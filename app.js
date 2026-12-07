@@ -413,6 +413,11 @@
         main.appendChild(content());
     }
     wrap.appendChild(main);
+    if (b.remind) {
+      el.dataset.remind = String(b.remind);
+      if (b.reminded) el.dataset.reminded = '1';
+      renderRemChip(el);
+    }
     return el;
   }
 
@@ -432,6 +437,7 @@
     if (type === 'toggle') { b.open = el.dataset.open === '1'; b.body = sanitize($('.tbody', el).innerHTML); }
     if (type === 'callout') b.icon = $('.callout-ic', el).textContent;
     if (type === 'page') b.pageId = el.dataset.page;
+    if (el.dataset.remind) { b.remind = +el.dataset.remind; if (el.dataset.reminded) b.reminded = true; }
     if (type === 'image') {
       const img = $('img', el);
       if (img.dataset.img) b.img = img.dataset.img; else b.src = img.getAttribute('src');
@@ -530,7 +536,7 @@
 
   function changeType(el, type, opts = {}) {
     const old = readBlock(el);
-    const nb = { id: old.id, type, html: TEXT_TYPES.has(old.type) ? old.html : '', color: old.color };
+    const nb = { id: old.id, type, html: TEXT_TYPES.has(old.type) ? old.html : '', color: old.color, remind: old.remind, reminded: old.reminded };
     if (old.type === 'code' && type !== 'code') nb.html = esc(old.html).replace(/\n/g, '<br>');
     if (type === 'code' && old.type !== 'code') nb.html = plain(old.html);
     if (type === 'toggle') { nb.open = true; nb.body = ''; }
@@ -607,9 +613,12 @@
     const el = blockOf(e.target);
     if (!el) return;
     if (e.target.closest('.check, .tg-arrow, .callout-ic')) db.settings.pristine = false;
+    if (e.target.closest('.rem-chip')) { reminderSheet(el); return; }
     if (e.target.closest('.check')) {
       el.dataset.checked = el.dataset.checked === '1' ? '0' : '1';
+      renderRemChip(el);
       scheduleSave();
+      setTimeout(updateRemCount, 500);
     } else if (e.target.closest('.tg-arrow')) {
       el.dataset.open = el.dataset.open === '1' ? '0' : '1';
       if (el.dataset.open === '1') placeCaret($('.tbody', el), true);
@@ -1174,6 +1183,7 @@
       { ic: '↓', label: 'Mover para baixo', run: () => moveBlock(el, 1) },
       { ic: '＋', label: 'Inserir bloco abaixo', run: () => blockPicker(el) },
     );
+    items.push({ ic: '⏰', label: el.dataset.remind ? 'Lembrete: ' + fmtWhen(+el.dataset.remind) : 'Lembrete…', run: () => reminderSheet(el) });
     if (el.dataset.type === 'page') items.push({ ic: '↗', label: 'Abrir página', run: () => alive(el.dataset.page) && openPage(el.dataset.page) });
     if (el.dataset.type === 'image') items.push({ ic: '🖼', label: 'Trocar imagem', run: () => pickImage(el, true) });
     items.push('-');
@@ -1238,6 +1248,7 @@
         break;
       case 'bold': case 'italic': document.execCommand(k); scheduleSave(); break;
       case 'mark': wrapSelection('mark'); scheduleSave(); break;
+      case 'remind': reminderSheet(el); break;
       case 'up': moveBlock(el, -1); break;
       case 'down': moveBlock(el, 1); break;
     }
@@ -1605,6 +1616,7 @@
     if (!has && db.root.some(alive)) { openPage(db.root.find(alive)); return; }
     renderCrumbs();
     if (has) { renderHead(); renderEditor(); }
+    updateRemCount();
     document.title = has ? titleOf(db.pages[currentId]) + ' · Notas' : 'Notas';
   }
 
@@ -1785,6 +1797,10 @@
         <span class="avatar">${sync.user ? esc((sync.user.email || '?')[0].toUpperCase()) : '☁︎'}</span>
         <span class="s-txt">${sync.user ? esc(sync.user.email) : 'Entrar ou criar conta'}<small>${esc(syncLabel())}</small></span>
         <span class="chev-r">›</span></button>
+      <button class="set-row account-row" data-act="notify" type="button">
+        <span class="avatar">⏰</span>
+        <span class="s-txt">Notificações<small>${esc(notifyLabel())}</small></span>
+        <span class="chev-r">›</span></button>
       <div class="set-row"><div class="s-txt">Tema</div>
         <div class="seg">${[['auto', 'Auto'], ['light', 'Claro'], ['dark', 'Escuro']].map(([v, l]) => `<button type="button" data-theme="${v}" class="${t === v ? 'on' : ''}">${l}</button>`).join('')}</div></div>
       <div class="set-row"><div class="s-txt">Backup<small>Salva páginas e fotos num arquivo .json</small></div><button class="btn" data-act="export" type="button">Exportar</button></div>
@@ -1801,6 +1817,7 @@
       if (th) { db.settings.theme = th; applyTheme(); persist(); $$('[data-theme]', body).forEach((b) => b.classList.toggle('on', b.dataset.theme === th)); return; }
       const act = e.target.closest('[data-act]')?.dataset.act;
       if (act === 'account') openAccount();
+      else if (act === 'notify') openNotifySettings();
       else if (act === 'export') exportJson();
       else if (act === 'import') { $('#fileJson').value = ''; $('#fileJson').click(); }
       else if (act === 'reset' && confirm('Apagar TODAS as páginas deste aparelho? Isso não pode ser desfeito.')) {
@@ -1898,6 +1915,349 @@
     }
   });
 
+  // ============ lembretes e notificações ============
+  function fmtWhen(ts) {
+    const d = new Date(ts), now = new Date();
+    const hm = d.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
+    const day = (x) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
+    const diff = Math.round((day(d) - day(now)) / 864e5);
+    if (diff === 0) return 'hoje ' + hm;
+    if (diff === 1) return 'amanhã ' + hm;
+    if (diff === -1) return 'ontem ' + hm;
+    if (diff > 1 && diff < 7) return d.toLocaleDateString('pt-BR', { weekday: 'short' }).replace('.', '') + ' ' + hm;
+    return d.toLocaleDateString('pt-BR', { day: 'numeric', month: 'short' }).replace('.', '') + (d.getFullYear() !== now.getFullYear() ? ' ' + d.getFullYear() : '') + ' ' + hm;
+  }
+
+  function renderRemChip(el) {
+    const wrap = el.querySelector(':scope > .bwrap');
+    if (!wrap) return;
+    let chip = wrap.querySelector(':scope > .rem-chip');
+    const ts = +el.dataset.remind || 0;
+    if (!ts) { chip?.remove(); return; }
+    if (!chip) {
+      chip = document.createElement('button');
+      chip.type = 'button'; chip.className = 'rem-chip'; chip.tabIndex = -1;
+      wrap.appendChild(chip);
+    }
+    const done = el.dataset.type === 'todo' && el.dataset.checked === '1';
+    chip.textContent = '⏰ ' + fmtWhen(ts);
+    chip.classList.toggle('late', !done && ts < Date.now());
+    chip.classList.toggle('done', done);
+  }
+
+  function allReminders() {
+    if (currentId && editor.dataset.page === currentId && db.pages[currentId]) db.pages[currentId].blocks = collectBlocks();
+    const out = [];
+    for (const p of Object.values(db.pages)) {
+      if (p.trashed) continue;
+      for (const b of p.blocks || []) {
+        if (!b.remind) continue;
+        out.push({ id: b.id, pageId: p.id, page: p, block: b, at: b.remind, text: plain(b.html || b.caption || '').trim(), done: b.type === 'todo' && !!b.checked, reminded: !!b.reminded });
+      }
+    }
+    return out.sort((a, b) => a.at - b.at);
+  }
+
+  function updateRemCount() {
+    if (!db) return;
+    const pend = allReminders().filter((r) => !r.done);
+    const c = $('#remCount');
+    c.hidden = !pend.length;
+    c.textContent = pend.length;
+    c.classList.toggle('late', pend.some((r) => r.at < Date.now()));
+  }
+
+  function reminderSheet(el) {
+    if (!el || !el.isConnected) return;
+    const cur = +el.dataset.remind || 0;
+    const now = new Date();
+    const at = (d, h, m = 0) => { const x = new Date(); x.setDate(x.getDate() + d); x.setHours(h, m, 0, 0); return x.getTime(); };
+    const opts = [['Daqui a 1 hora', Date.now() + 3600e3]];
+    if (now.getHours() < 17) opts.push(['Hoje às 18:00', at(0, 18)]);
+    else if (now.getHours() < 20) opts.push(['Hoje às 21:00', at(0, 21)]);
+    opts.push(['Amanhã às 9:00', at(1, 9)]);
+    const toMon = ((8 - now.getDay()) % 7) || 7;
+    if (toMon > 1) opts.push(['Segunda às 9:00', at(toMon, 9)]);
+    const local = (ts) => new Date(ts - new Date(ts).getTimezoneOffset() * 60000).toISOString().slice(0, 16);
+    const html = `<div class="sheet-title">⏰ Lembrete${cur ? ' · ' + esc(fmtWhen(cur)) : ''}</div>`
+      + opts.map(([l, ts]) => `<button class="sheet-item" data-ts="${ts}" type="button"><span class="si-ic">⏰</span>${esc(l)}<span style="margin-left:auto;color:var(--fg-faint);font-size:13px">${esc(fmtWhen(ts))}</span></button>`).join('')
+      + `<div class="pick-label">Escolher data e hora</div><div class="rem-pick"><input type="datetime-local" value="${local(cur || at(1, 9))}"><button class="primary-btn wide" data-act="custom" type="button">Salvar lembrete</button></div>`
+      + (cur ? '<button class="sheet-item danger" data-act="remove" type="button"><span class="si-ic">✕</span>Remover lembrete</button>' : '')
+      + notifyTipHtml(true);
+    const panel = openSheet(null, [{ html }]);
+    panel.onclick = (e) => {
+      const b = e.target.closest('button');
+      if (!b) return;
+      let ts;
+      if (b.dataset.ts) ts = +b.dataset.ts;
+      else if (b.dataset.act === 'custom') {
+        const v = $('input', panel).value;
+        ts = v ? new Date(v).getTime() : NaN;
+        if (!(ts > Date.now())) { toast('Escolha um horário no futuro.'); return; }
+      } else if (b.dataset.act === 'remove') ts = 0;
+      else if (b.dataset.act === 'notify') { closeSheet(); enableNotifications(); return; }
+      else return;
+      closeSheet();
+      setReminder(el, ts);
+    };
+  }
+
+  function setReminder(el, ts) {
+    if (ts) { el.dataset.remind = String(ts); delete el.dataset.reminded; }
+    else { delete el.dataset.remind; delete el.dataset.reminded; }
+    renderRemChip(el);
+    flush();
+    updateRemCount();
+    if (ts) {
+      toast('⏰ Lembrete ' + fmtWhen(ts));
+      // pedir permissão precisa acontecer dentro do toque do usuário
+      if (window.Notification?.permission === 'default') {
+        Notification.requestPermission().then((p) => { if (p === 'granted') enablePush(true); });
+      }
+    }
+  }
+
+  function goToBlock(pid, bid) {
+    if (!alive(pid)) return;
+    if (pid !== currentId) openPage(pid);
+    const el = editor.querySelector(`[data-id="${CSS.escape(bid)}"]`);
+    if (!el) return;
+    el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    el.classList.remove('flash'); void el.offsetWidth; el.classList.add('flash');
+  }
+
+  function openReminders() {
+    if (currentId) flush();
+    const list = allReminders();
+    const pending = list.filter((r) => !r.done), done = list.filter((r) => r.done);
+    const row = (r) => `<button class="rem-row ${!r.done && r.at < Date.now() ? 'late' : ''}" data-page="${esc(r.pageId)}" data-block="${esc(r.id)}" type="button">
+      <span class="r-ic">${r.done ? '✅' : '⏰'}</span>
+      <span class="r-main"><div class="r-title">${esc(r.text || 'Lembrete')}</div><div class="r-path">${esc(iconOf(r.page) + ' ' + titleOf(r.page))}</div></span>
+      <span class="rem-when">${esc(fmtWhen(r.at))}</span></button>`;
+    const body = openModal('Lembretes', notifyTipHtml(true)
+      + (pending.length ? pending.map(row).join('') : '<div class="pop-empty">Nenhum lembrete pendente. Toque no ⋮⋮ de um bloco (ou no ⏰ acima do teclado) e escolha “Lembrete”.</div>')
+      + (done.length ? '<div class="pop-label">Concluídos</div>' + done.map(row).join('') : ''));
+    body.onclick = (e) => {
+      if (e.target.closest('[data-act="notify"]')) { closeModal(); enableNotifications(); return; }
+      const b = e.target.closest('.rem-row');
+      if (!b) return;
+      closeModal();
+      goToBlock(b.dataset.page, b.dataset.block);
+    };
+  }
+
+  // avisa os lembretes que venceram (com o app aberto)
+  const LATE_WINDOW = 10 * 60e3;
+  function checkReminders() {
+    if (!db) return;
+    const now = Date.now();
+    let changed = false;
+    for (const r of allReminders()) {
+      if (r.done || r.reminded || r.at > now) continue;
+      r.block.reminded = true;
+      changed = true;
+      const el = r.pageId === currentId ? editor.querySelector(`[data-id="${CSS.escape(r.id)}"]`) : null;
+      if (el) el.dataset.reminded = '1';
+      // muito atrasado (app estava fechado): o servidor já avisou; só mostra na lista
+      if (now - r.at < LATE_WINDOW) showReminder(r);
+    }
+    if (changed) persist();
+    $$('.block[data-remind]', editor).forEach(renderRemChip);
+    updateRemCount();
+  }
+
+  async function showReminder(r) {
+    const title = r.text || 'Lembrete';
+    toast('⏰ ' + title, { label: 'Abrir', run: () => goToBlock(r.pageId, r.id) });
+    if (!document.hidden) return;
+    try {
+      if (window.Notification?.permission === 'granted') {
+        const reg = await navigator.serviceWorker?.getRegistration();
+        reg?.showNotification(title, { body: `${iconOf(r.page)} ${titleOf(r.page)}`, tag: 'rem-' + r.id, icon: 'icons/icon-192.png', data: { url: './#' + r.pageId + ':' + r.id } });
+      }
+    } catch {}
+  }
+
+  const isIOS = /iP(hone|ad|od)/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  const standalone = () => matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
+  function notifyState() {
+    if (!('Notification' in window) || !('serviceWorker' in navigator)) return isIOS && !standalone() ? 'install' : 'unsupported';
+    if (Notification.permission === 'denied') return 'denied';
+    if (Notification.permission === 'default') return 'ask';
+    if (!sync.user) return 'local';
+    if (!db.settings.pushOk) return 'server';
+    return 'ok';
+  }
+  function notifyLabel() {
+    return { install: 'Instale o app na Tela de Início para ativar', unsupported: 'Não disponível neste navegador', denied: 'Bloqueadas nos Ajustes do iPhone',
+      ask: 'Toque para ativar', local: 'Ativas com o app aberto', server: 'Ativas com o app aberto · falta o servidor', ok: 'Ativas, mesmo com o app fechado' }[notifyState()];
+  }
+  function notifyTipHtml(withButton) {
+    const st = notifyState();
+    const msg = {
+      install: 'Para receber notificações no iPhone, adicione o app à Tela de Início (Safari → Compartilhar → “Adicionar à Tela de Início”) e abra por lá.',
+      unsupported: 'Este navegador não mostra notificações. O lembrete aparece quando o app estiver aberto.',
+      denied: 'As notificações estão bloqueadas. Ative em Ajustes do iPhone → Notificações → Notas.',
+      ask: 'Ative as notificações para ser avisado na hora.',
+      local: 'Você será avisado com o app aberto. Para receber avisos com o app fechado, entre na sua conta.',
+      server: 'Para receber avisos com o app fechado, falta ligar as notificações no servidor.',
+      ok: '',
+    }[st];
+    if (!msg) return '';
+    const btn = withButton && (st === 'ask' || st === 'server')
+      ? `<button class="btn" data-act="notify" type="button" style="margin-top:8px;display:block">${st === 'ask' ? 'Ativar notificações' : 'Ver como ligar'}</button>` : '';
+    return `<div class="notify-tip">${esc(msg)}${btn}</div>`;
+  }
+
+  async function enableNotifications() {
+    let st = notifyState();
+    if (st === 'ask') {
+      const perm = await Notification.requestPermission();
+      if (perm !== 'granted') { toast('Notificações não permitidas.'); return; }
+      st = notifyState();
+      if (st !== 'server') toast('Notificações ativadas');
+    }
+    if (st === 'server' || st === 'ok') {
+      const ok = await enablePush();
+      if (ok) toast('Notificações ativadas, mesmo com o app fechado');
+      else openPushSetup();
+    } else if (st !== 'local') openNotifySettings();
+  }
+
+  const b64ToBytes = (str) => {
+    const pad = '='.repeat((4 - (str.length % 4)) % 4);
+    const bin = atob((str + pad).replace(/-/g, '+').replace(/_/g, '/'));
+    return Uint8Array.from(bin, (c) => c.charCodeAt(0));
+  };
+  const sameBytes = (a, b) => { if (!a) return false; const x = new Uint8Array(a); return x.length === b.length && x.every((v, i) => v === b[i]); };
+  const pushFnURL = () => sbConfig().url + '/functions/v1/notas-push';
+
+  // inscreve este aparelho para receber avisos do servidor (Web Push)
+  async function enablePush(silent = false) {
+    if (!sync.client || !sync.user || !('PushManager' in window) || window.Notification?.permission !== 'granted') return false;
+    try {
+      const cfg = sbConfig();
+      const res = await fetch(pushFnURL() + '?origin=' + encodeURIComponent(location.origin), { headers: { apikey: cfg.key } });
+      if (!res.ok) throw new Error('função notas-push respondeu ' + res.status);
+      const { publicKey } = await res.json();
+      const key = b64ToBytes(publicKey);
+      const reg = await navigator.serviceWorker.ready;
+      let sub = await reg.pushManager.getSubscription();
+      if (sub && !sameBytes(sub.options?.applicationServerKey, key)) { await sub.unsubscribe(); sub = null; }
+      if (!sub) sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: key });
+      const j = sub.toJSON();
+      const { error } = await sync.client.from('notas_push_subs').upsert(
+        { user_id: sync.user.id, endpoint: j.endpoint, keys: j.keys, ua: navigator.userAgent.slice(0, 200) }, { onConflict: 'endpoint' });
+      if (error) throw error;
+      db.settings.pushOk = true;
+      db.settings.pushEndpoint = j.endpoint;
+      db.sync.remSig = '';
+      persistNow();
+      syncSoon(300);
+      return true;
+    } catch (e) {
+      console.warn('push', e);
+      db.settings.pushOk = false;
+      if (!silent) toast('O servidor ainda não está pronto para notificações.');
+      return false;
+    }
+  }
+
+  // mantém no servidor a lista de lembretes futuros (o servidor envia na hora certa)
+  async function syncReminders(uidUser) {
+    if (sync.noRemTable) return;
+    const want = new Map();
+    for (const r of allReminders()) {
+      if (r.done || r.reminded || r.at < Date.now() - 60e3) continue;
+      want.set(r.id, {
+        user_id: uidUser, id: r.id, page_id: r.pageId, sent: false,
+        title: (r.text || 'Lembrete').slice(0, 140), body: `${iconOf(r.page)} ${titleOf(r.page)}`.slice(0, 140),
+        at: new Date(r.at).toISOString(),
+      });
+    }
+    const sig = JSON.stringify([...want.values()]);
+    if (sig === db.sync.remSig) return;
+    const T = () => sync.client.from('notas_reminders');
+    const { data: have, error } = await T().select('id,at,title,body,sent');
+    if (error) { if (/notas_reminders|relation|schema cache/i.test(error.message)) sync.noRemTable = true; throw error; }
+    const old = new Map(have.map((h) => [h.id, h]));
+    const del = have.filter((h) => !h.sent && !want.has(h.id)).map((h) => h.id);
+    const up = [...want.values()].filter((w) => {
+      const h = old.get(w.id);
+      return !h || new Date(h.at).getTime() !== new Date(w.at).getTime() || h.title !== w.title || h.body !== w.body;
+    });
+    for (const part of chunk(del, 100)) { const { error: e1 } = await T().delete().in('id', part); if (e1) throw e1; }
+    for (const part of chunk(up, 100)) { const { error: e2 } = await T().upsert(part, { onConflict: 'user_id,id' }); if (e2) throw e2; }
+    db.sync.remSig = sig;
+  }
+
+  function openNotifySettings() {
+    const st = notifyState();
+    const body = openModal('Notificações', `
+      <div class="acct-card"><span class="avatar big">⏰</span><div><b>${esc(notifyLabel())}</b><small>${isIOS ? 'iPhone' : 'Este aparelho'}</small></div></div>
+      ${notifyTipHtml(false)}
+      <div class="acct-actions">
+        ${st === 'ask' || st === 'server' || st === 'ok' ? `<button class="primary-btn wide" data-act="enable" type="button">${st === 'ok' ? 'Enviar notificação de teste' : 'Ativar notificações'}</button>` : ''}
+        ${st === 'local' ? '<button class="primary-btn wide" data-act="login" type="button">Entrar na conta</button>' : ''}
+        ${sync.user ? '<button class="btn wide" data-act="setup" type="button">Como ligar as notificações no servidor</button>' : ''}
+      </div>`);
+    body.onclick = async (e) => {
+      const act = e.target.closest('[data-act]')?.dataset.act;
+      if (act === 'enable') {
+        if (st === 'ok') { await testPush(); return; }
+        closeModal(); enableNotifications();
+      } else if (act === 'login') openAccount();
+      else if (act === 'setup') openPushSetup();
+    };
+  }
+
+  async function testPush() {
+    try {
+      const res = await fetch(pushFnURL(), { method: 'POST', headers: { apikey: sbConfig().key, 'Content-Type': 'application/json' }, body: JSON.stringify({ test: db.settings.pushEndpoint }) });
+      toast(res.ok ? 'Teste enviado. A notificação deve chegar em instantes.' : 'O servidor não conseguiu enviar o teste.');
+    } catch { toast('Sem conexão com o servidor.'); }
+  }
+
+  function openPushSetup() {
+    const url = sbConfig().url || 'https://SEU-PROJETO.supabase.co';
+    const cron = `create extension if not exists pg_cron;
+create extension if not exists pg_net;
+select cron.schedule('notas-lembretes', '* * * * *', $$
+  select net.http_post(
+    url := '${url}/functions/v1/notas-push',
+    headers := '{"Content-Type": "application/json"}'::jsonb,
+    body := '{}'::jsonb
+  );
+$$);`;
+    const texts = { cron };
+    fetch('supabase.sql').then((r) => r.ok && r.text()).then((t) => { if (t) texts.sql = t; }).catch(() => {});
+    fetch('supabase/functions/notas-push/index.ts').then((r) => r.ok && r.text()).then((t) => { if (t) texts.fn = t; }).catch(() => {});
+    const body = openModal('Notificações no servidor', `
+      <p class="acct-note">Para o iPhone avisar com o app fechado, o Supabase precisa enviar as notificações. É feito uma vez só, no painel do Supabase:</p>
+      <ol class="steps">
+        <li><b>SQL Editor</b> → cole o SQL das tabelas e toque em Run. <button class="btn" data-copy="sql" type="button">Copiar SQL das tabelas</button></li>
+        <li><b>Edge Functions</b> → Deploy a new function → editor. Nome: <b>notas-push</b>. Cole o código e publique. <button class="btn" data-copy="fn" type="button">Copiar código da função</button></li>
+        <li>Nos ajustes da função, desligue <b>Verify JWT</b> (Enforce JWT verification).</li>
+        <li><b>SQL Editor</b> de novo → cole o agendador (roda a cada minuto). <button class="btn" data-copy="cron" type="button">Copiar agendador</button></li>
+        <li>Volte aqui e toque em <b>Ativar e testar</b>.</li>
+      </ol>
+      <div class="acct-actions"><button class="primary-btn wide" data-act="test" type="button">Ativar e testar</button></div>`);
+    body.onclick = async (e) => {
+      const c = e.target.closest('[data-copy]')?.dataset.copy;
+      if (c) {
+        const t = texts[c];
+        if (!t) { toast('Ainda carregando… tente de novo.'); return; }
+        try { await navigator.clipboard.writeText(t); toast('Copiado'); } catch { prompt('Copie o texto:', t); }
+        return;
+      }
+      if (e.target.closest('[data-act="test"]')) {
+        if (window.Notification?.permission === 'default') await Notification.requestPermission();
+        const ok = await enablePush();
+        if (ok) { closeModal(); await testPush(); }
+      }
+    };
+  }
+
   // ============ conta e sincronização (Supabase) ============
   const SB_KEY = 'notas.supabase';
   const sync = { client: null, user: null, running: false, again: false, timer: null, state: 'off', error: '' };
@@ -1934,11 +2294,11 @@
         sync.user = session?.user || null;
         setSyncState(sync.user ? 'idle' : 'out');
         // não chamar o Supabase dentro deste callback; agenda para depois
-        if (sync.user && sync.user.id !== was) setTimeout(syncNow, 0);
+        if (sync.user && sync.user.id !== was) setTimeout(() => { syncNow(); enablePush(true); }, 0);
         if (ev === 'PASSWORD_RECOVERY') setTimeout(askNewPassword, 300);
       });
       setSyncState(sync.user ? 'idle' : 'out');
-      if (sync.user) syncNow();
+      if (sync.user) { syncNow(); enablePush(true); }
     } catch (e) {
       console.error(e);
       setSyncState('error', 'Não foi possível conectar ao servidor.');
@@ -2039,7 +2399,7 @@
           if (local && (local.updated || 0) <= r.updated) {
             delete db.pages[r.id]; sigs.delete(r.id); delete db.sync.dirty[r.id];
             touchedTree = true;
-            if (r.id === currentId) touchedCurrent = true;
+            if (r.id === currentId) { touchedCurrent = true; editor.dataset.page = ''; }
           } else if (local) db.sync.dirty[r.id] = 1;
           delete db.sync.tomb[r.id];
           continue;
@@ -2067,7 +2427,8 @@
             db.pages[r.id] = { ...r.data, updated: r.updated };
             sigs.set(r.id, sigOf(db.pages[r.id]));
             delete db.sync.dirty[r.id];
-            if (r.id === currentId) touchedCurrent = true;
+            // o editor na tela ficou desatualizado: ninguém deve ler dele até redesenhar
+            if (r.id === currentId) { touchedCurrent = true; editor.dataset.page = ''; }
           }
           touchedTree = true;
         }
@@ -2113,13 +2474,15 @@
         }
       }
 
+      await syncReminders(uidUser).catch((e) => console.warn('lembretes', e));
+
       db.sync.last = Date.now();
       db.settings.pristine = false;
       await persistNow();
       setSyncState('ok');
       if (touchedTree || touchedCurrent) {
         if (currentId && !db.pages[currentId]) currentId = null;
-        if (touchedCurrent && !editingNow()) render();
+        if (touchedCurrent) render();
         else { renderSidebar(); renderCrumbs(); }
         if (!currentId) openPage(db.settings.last && alive(db.settings.last) ? db.settings.last : db.root.find(alive));
       }
@@ -2328,6 +2691,7 @@
   $('#btnSearch').addEventListener('click', fromSidebar(openSearch));
   $('#btnSettings').addEventListener('click', fromSidebar(openSettings));
   $('#btnTrash').addEventListener('click', fromSidebar(openTrash));
+  $('#btnReminders').addEventListener('click', fromSidebar(openReminders));
   $('#btnNewPage').addEventListener('click', () => newPage(null));
   $('#btnNewPageTop').addEventListener('click', () => newPage(null));
   $('#btnFirstPage').addEventListener('click', () => newPage(null));
@@ -2430,9 +2794,16 @@
   document.addEventListener('click', (e) => {
     if (slash.open && !slashBox.contains(e.target) && !kbar.contains(e.target)) closeSlash();
   });
-  window.addEventListener('hashchange', () => {
-    const id = location.hash.slice(1);
-    if (id && id !== currentId && alive(id)) openPage(id);
+  window.addEventListener('hashchange', () => openFromHash(location.hash.slice(1)));
+  function openFromHash(h) {
+    const [pid, bid] = decodeURIComponent(h || '').split(':');
+    if (!alive(pid)) return false;
+    if (bid) goToBlock(pid, bid);
+    else if (pid !== currentId) openPage(pid);
+    return true;
+  }
+  navigator.serviceWorker?.addEventListener('message', (e) => {
+    if (e.data?.type === 'open') openFromHash(new URL(e.data.url).hash.slice(1));
   });
   document.addEventListener('visibilitychange', () => { if (document.hidden) flush(); });
   window.addEventListener('pagehide', flush);
@@ -2450,18 +2821,21 @@
   };
   window.addEventListener('online', () => syncNow());
   window.addEventListener('offline', () => sync.user && setSyncState('offline'));
-  document.addEventListener('visibilitychange', () => { if (!document.hidden) syncSoon(300); });
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) { syncSoon(300); checkReminders(); } });
   setInterval(() => { if (!document.hidden) syncNow(); }, 60000);
 
   // ============ início ============
   (async () => {
     await load();
     applyTheme();
-    const fromHash = location.hash.slice(1);
-    const start = alive(fromHash) ? fromHash : alive(db.settings.last) ? db.settings.last : db.root.find(alive);
+    const [hashPage, hashBlock] = decodeURIComponent(location.hash.slice(1)).split(':');
+    const start = alive(hashPage) ? hashPage : alive(db.settings.last) ? db.settings.last : db.root.find(alive);
     openPage(start || null);
+    if (hashBlock && start === hashPage) goToBlock(hashPage, hashBlock);
     document.body.classList.add('ready');
     initSync();
+    checkReminders();
+    setInterval(checkReminders, 15000);
   })();
 
   if ('serviceWorker' in navigator && location.protocol !== 'file:') {

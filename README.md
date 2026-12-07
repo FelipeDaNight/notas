@@ -12,6 +12,7 @@ Não precisa de build: são arquivos estáticos (`index.html`, `styles.css`, `ap
 - **Páginas aninhadas** com ícone, capa, favoritos e caminho no topo
 - **Blocos**: texto, títulos, tarefas, marcadores, numerada, alternável, citação, destaque, código, divisória, foto (galeria ou câmera) e subpágina
 - **Alça ⋮⋮**: toque para transformar, duplicar, mover, colorir e apagar; arraste para reordenar
+- **Lembretes com notificação**: no ⋮⋮ do bloco ou no ⏰ acima do teclado (daqui a 1 hora, hoje, amanhã, segunda ou data e hora livres); lista em **Lembretes** no menu
 - **Login e sincronização** (opcional) com Supabase: notas e fotos em todos os aparelhos, funcionando offline e enviando as mudanças quando a internet volta
 - **Busca**, **lixeira**, tema claro/escuro, **backup** em `.json` (com fotos) e exportação em Markdown
 - No computador: comando `/`, atalhos de digitação (`#`, `-`, `1.`, `[]`, `>`, `"`, `---`, ```` ``` ````) e ⌘K para buscar
@@ -36,6 +37,31 @@ Depois disso, toque em **Conta** no app e crie sua conta com e-mail e senha. As 
 
 **Como funciona:** cada página é salva no aparelho (IndexedDB) e sincronizada com a tabela `notas_docs`. Se a mesma página for editada em dois aparelhos sem internet, fica a versão editada por último. Fotos vão para o bucket privado `notas`. As regras (RLS) do `supabase.sql` garantem que cada pessoa só acessa as próprias notas; a chave anon é pública por natureza.
 
+## Ativar as notificações dos lembretes
+
+- **Com o app aberto**, o aviso aparece na hora, sem configurar nada.
+- **Com o app fechado**, o iPhone só recebe notificação vinda de um servidor (Web Push, iOS 16.4 ou mais novo, com o app instalado na Tela de Início). Isso usa o mesmo Supabase do login:
+
+1. Rode de novo o [`supabase.sql`](supabase.sql) (ele cria também as tabelas dos lembretes).
+2. Em **Edge Functions → Deploy a new function**, crie a função **`notas-push`** com o código de [`supabase/functions/notas-push/index.ts`](supabase/functions/notas-push/index.ts). Nos ajustes dela, desligue **Verify JWT**.
+3. No **SQL Editor**, crie o agendador que chama a função a cada minuto (troque `SEU-PROJETO`):
+
+```sql
+create extension if not exists pg_cron;
+create extension if not exists pg_net;
+select cron.schedule('notas-lembretes', '* * * * *', $$
+  select net.http_post(
+    url := 'https://SEU-PROJETO.supabase.co/functions/v1/notas-push',
+    headers := '{"Content-Type": "application/json"}'::jsonb,
+    body := '{}'::jsonb
+  );
+$$);
+```
+
+4. No app: **Conta → Notificações → Ativar notificações**. O app também mostra esses passos com botões de copiar, já com o endereço do seu projeto.
+
+As chaves de envio (VAPID) são criadas pela própria função na primeira vez e ficam numa tabela que o app não consegue ler.
+
 ## Rodar no computador
 
 ```bash
@@ -49,5 +75,7 @@ Abra `http://localhost:8000`.
 Ao mudar os arquivos, aumente `VERSION` em `sw.js` (ex.: `notas-v3`) para os aparelhos baixarem a nova versão.
 
 ## Créditos
+
+Ícones em `icons/src/` (claro, escuro e versão pequena); os PNGs em `icons/` são gerados a partir deles.
 
 `vendor/supabase.js` é a biblioteca [supabase-js](https://github.com/supabase/supabase-js) (licença MIT, em `vendor/LICENSE-supabase`).

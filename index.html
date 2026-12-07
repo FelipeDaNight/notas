@@ -13,7 +13,8 @@
   <meta name="format-detection" content="telephone=no">
   <meta name="apple-mobile-web-app-title" content="Notas">
   <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
-  <link rel="icon" href="icons/favicon-64.png">
+  <link rel="icon" href="icons/favicon-64.png" media="(prefers-color-scheme: light)">
+  <link rel="icon" href="icons/favicon-dark-64.png" media="(prefers-color-scheme: dark)">
   <link rel="manifest" href="manifest.webmanifest">
   <link rel="stylesheet" href="styles.css">
 </head>
@@ -21,11 +22,12 @@
   <div id="app">
     <aside id="sidebar" aria-label="Páginas">
       <div class="sb-head">
-        <div class="sb-brand"><img class="brand-mark" src="icons/icon-192.png" alt=""> Notas</div>
+        <div class="sb-brand"><img class="brand-mark only-light" src="icons/brand-claro.png" alt=""><img class="brand-mark only-dark" src="icons/brand-escuro.png" alt=""> Notas</div>
         <button class="sync-badge" id="syncBadge" data-state="off" type="button"><span class="sync-dot"></span><span class="sync-txt">Entrar</span></button>
         <button class="icon-btn only-mobile" id="sbClose" aria-label="Fechar menu">✕</button>
       </div>
       <button class="sb-item" id="btnSearch"><span class="sb-ic">🔍</span> Buscar</button>
+      <button class="sb-item" id="btnReminders"><span class="sb-ic">⏰</span> Lembretes <span class="sb-count" id="remCount" hidden></span></button>
       <button class="sb-item" id="btnSettings"><span class="sb-ic">⚙️</span> Ajustes</button>
       <button class="sb-item" id="btnNewPageTop"><span class="sb-ic">➕</span> Nova página</button>
 
@@ -116,6 +118,7 @@
     <button data-k="bold" aria-label="Negrito"><b>B</b></button>
     <button data-k="italic" aria-label="Itálico"><i>I</i></button>
     <button data-k="mark" aria-label="Destacar">🖍</button>
+    <button data-k="remind" aria-label="Lembrete">⏰</button>
     <button data-k="up" aria-label="Mover bloco para cima">↑</button>
     <button data-k="down" aria-label="Mover bloco para baixo">↓</button>
     <button data-k="done" class="kdone" aria-label="Fechar teclado">OK</button>
