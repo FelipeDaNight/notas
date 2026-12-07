@@ -1,8 +1,9 @@
 // Cache do app para funcionar offline. Mude a versão ao publicar alterações.
-const VERSION = 'notas-v1';
+const VERSION = 'notas-v2';
 const ASSETS = [
-  './', 'index.html', 'styles.css', 'app.js', 'manifest.webmanifest',
-  'icons/icon-192.png', 'icons/icon-512.png', 'icons/apple-touch-icon.png',
+  './', 'index.html', 'styles.css', 'app.js', 'config.js', 'manifest.webmanifest',
+  'vendor/supabase.js',
+  'icons/icon-192.png', 'icons/icon-512.png', 'icons/apple-touch-icon.png', 'icons/favicon-64.png',
 ];
 
 self.addEventListener('install', (e) => {

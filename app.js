@@ -1,5 +1,5 @@
 /* Notas — editor de páginas em blocos, offline, feito para o iPhone (PWA).
-   Tudo fica salvo no próprio aparelho (localStorage). */
+   Salva no aparelho (IndexedDB) e, com login, sincroniza na nuvem (Supabase). */
 (() => {
   'use strict';
 
@@ -12,49 +12,140 @@
   const isTouch = () => matchMedia('(hover: none)').matches;
   const KEY = 'notas.db.v1';
 
+  // ============ armazenamento (IndexedDB) ============
+  const idb = (() => {
+    let dbp = null;
+    const open = () => dbp ||= new Promise((res, rej) => {
+      const r = indexedDB.open('notas', 1);
+      r.onupgradeneeded = () => { r.result.createObjectStore('kv'); r.result.createObjectStore('images'); };
+      r.onsuccess = () => res(r.result);
+      r.onerror = () => rej(r.error);
+    });
+    const run = (st, mode, fn) => open().then((d) => new Promise((res, rej) => {
+      const t = d.transaction(st, mode);
+      const req = fn(t.objectStore(st));
+      t.oncomplete = () => res(req && req.result);
+      t.onerror = () => rej(t.error);
+      t.onabort = () => rej(t.error);
+    }));
+    return {
+      get: (st, k) => run(st, 'readonly', (s) => s.get(k)),
+      put: (st, k, v) => run(st, 'readwrite', (s) => s.put(v, k)),
+      clear: (st) => run(st, 'readwrite', (s) => s.clear()),
+    };
+  })();
+
   // ============ dados ============
   let db = null;
   let currentId = null;
   let saveTimer = null;
+  let useLS = false; // reserva caso o IndexedDB não esteja disponível
+  const sigs = new Map();
+  const bc = 'BroadcastChannel' in window ? new BroadcastChannel('notas') : null;
 
-  function load() {
-    try {
-      const raw = localStorage.getItem(KEY);
-      if (raw) {
-        const d = JSON.parse(raw);
-        d.pages ||= {}; d.root ||= []; d.settings ||= {};
-        d.settings.expanded ||= {};
-        return d;
+  function normalize(d) {
+    d.pages ||= {}; d.root ||= []; d.settings ||= {};
+    d.settings.expanded ||= {};
+    d.sync ||= {};
+    d.sync.dirty ||= {}; d.sync.tomb ||= {}; d.sync.uploaded ||= {};
+    d.metaUpdated ||= 0;
+    return d;
+  }
+  const sigOf = (p) => { const { updated, ...rest } = p; return JSON.stringify(rest); };
+  const metaSig = () => JSON.stringify(db.root);
+  function resetSigs() {
+    sigs.clear();
+    for (const p of Object.values(db.pages)) sigs.set(p.id, sigOf(p));
+    sigs.set('__meta', metaSig());
+  }
+
+  async function load() {
+    let d = null;
+    try { d = await idb.get('kv', 'db'); } catch (e) { useLS = true; }
+    let fromLS = false;
+    if (!d) {
+      try {
+        const raw = localStorage.getItem(KEY);
+        if (raw) { d = JSON.parse(raw); fromLS = true; if (!useLS) await migrateImages(d); }
+      } catch (e) { console.error(e); }
+    }
+    db = normalize(d || seed());
+    resetSigs();
+    await persistNow();
+    if (fromLS && !useLS) try { localStorage.removeItem(KEY); } catch {}
+  }
+
+  // versões antigas guardavam fotos como texto (data URL); agora ficam como arquivos
+  async function migrateImages(d) {
+    const toBlob = async (u) => (await fetch(u)).blob();
+    for (const p of Object.values(d.pages || {})) {
+      for (const b of p.blocks || []) {
+        if (b.type === 'image' && b.src?.startsWith('data:')) {
+          const id = uid();
+          await idb.put('images', id, await toBlob(b.src));
+          b.img = id; delete b.src;
+        }
       }
-    } catch (e) { console.error(e); }
-    return seed();
+      const m = /^url\("(data:[^"]+)"\)$/.exec(p.cover || '');
+      if (m) { const id = uid(); await idb.put('images', id, await toBlob(m[1])); p.cover = 'img:' + id; }
+    }
+  }
+
+  // descobre o que mudou desde o último salvamento e marca para sincronizar
+  function stamp() {
+    const now = Date.now();
+    let changed = false;
+    for (const p of Object.values(db.pages)) {
+      const sg = sigOf(p);
+      if (sigs.get(p.id) !== sg) {
+        sigs.set(p.id, sg);
+        p.updated = Math.max(now, (p.updated || 0) + 1);
+        db.sync.dirty[p.id] = 1;
+        changed = true;
+      }
+    }
+    const ms = metaSig();
+    if (sigs.get('__meta') !== ms) { sigs.set('__meta', ms); db.metaUpdated = now; db.sync.dirty.__meta = 1; changed = true; }
+    return changed;
   }
 
   function persist() {
-    try {
-      localStorage.setItem(KEY, JSON.stringify(db));
-    } catch (e) {
-      toast('Sem espaço para salvar. Remova imagens grandes ou exporte um backup.');
+    const changed = stamp();
+    persistNow();
+    if (changed) { bc?.postMessage('changed'); syncSoon(); }
+  }
+
+  let writing = null, writeAgain = false;
+  function persistNow() {
+    if (useLS) {
+      try { localStorage.setItem(KEY, JSON.stringify(db)); } catch { toast('Sem espaço para salvar. Exporte um backup.'); }
+      return Promise.resolve();
     }
+    if (writing) { writeAgain = true; return writing; }
+    // o IndexedDB copia os dados na hora e grava em segundo plano, sem travar a digitação
+    writing = idb.put('kv', 'db', db)
+      .catch((e) => { console.error(e); toast('Não foi possível salvar.'); })
+      .finally(() => { writing = null; if (writeAgain) { writeAgain = false; persistNow(); } });
+    return writing;
   }
 
   function scheduleSave() {
     clearTimeout(saveTimer);
-    saveTimer = setTimeout(flush, 350);
+    saveTimer = setTimeout(flush, 400);
+    updateQuickStart();
   }
 
   function flush() {
     clearTimeout(saveTimer);
-    if (currentId && db.pages[currentId]) {
-      const p = db.pages[currentId];
-      p.blocks = collectBlocks();
-      p.updated = Date.now();
+    if (currentId && db.pages[currentId] && editor.dataset.page === currentId) {
+      db.pages[currentId].blocks = collectBlocks();
     }
     persist();
   }
 
   function mkPage(parent = null, title = '', icon = '') {
     const id = uid();
+    if (db.settings) db.settings.pristine = false;
     db.pages[id] = {
       id, title, icon, cover: '', parent, children: [], blocks: [],
       favorite: false, trashed: false, full: false, created: Date.now(), updated: Date.now(),
@@ -66,10 +157,24 @@
     return id;
   }
 
+  // conserta a árvore depois de juntar dados de vários aparelhos
+  function fixTree() {
+    const P = db.pages;
+    const uniq = (a) => [...new Set(a)];
+    db.root = uniq(db.root).filter((id) => P[id] && !(P[id].parent && P[P[id].parent]));
+    for (const p of Object.values(P)) {
+      p.children = uniq(p.children || []).filter((c) => P[c] && P[c].parent === p.id);
+    }
+    for (const p of Object.values(P)) {
+      if (p.parent && P[p.parent]) { if (!P[p.parent].children.includes(p.id)) P[p.parent].children.push(p.id); }
+      else { p.parent = null; if (!db.root.includes(p.id)) db.root.push(p.id); }
+    }
+  }
+
   const B = (type, html = '', extra = {}) => ({ id: uid(), type, html, ...extra });
 
   function seed() {
-    db = { pages: {}, root: [], settings: { theme: 'auto', expanded: {} } };
+    db = { pages: {}, root: [], settings: { theme: 'auto', expanded: {}, pristine: true } };
     const welcome = mkPage(null, 'Bem-vindo ao Notas', '👋');
     const tasks = mkPage(welcome, 'Minhas tarefas', '✅');
     db.pages[tasks].blocks = [
@@ -78,13 +183,14 @@
       B('todo', 'Experimentar o comando <code>/</code>'),
     ];
     db.pages[welcome].blocks = [
-      B('callout', 'Tudo aqui fica salvo <b>no seu aparelho</b> e funciona offline.', { icon: '💡' }),
+      B('callout', 'Tudo fica salvo <b>no seu aparelho</b> e funciona sem internet. Entre numa conta em <b>Conta</b> para guardar na nuvem.', { icon: '💡' }),
       B('h2', 'Primeiros passos'),
-      B('p', 'Digite <code>/</code> em qualquer linha para inserir títulos, listas, tarefas, citações, código, imagens e subpáginas.'),
-      B('p', 'Atalhos de digitação: <code>#</code> título, <code>-</code> lista, <code>1.</code> numerada, <code>[]</code> tarefa, <code>&gt;</code> alternável, <code>"</code> citação, <code>---</code> divisória, <code>```</code> código.'),
-      B('bullet', 'Toque no <b>⋮⋮</b> à esquerda de um bloco para transformar, mover, colorir ou apagar.'),
-      B('bullet', 'Arraste o <b>⋮⋮</b> para reordenar blocos.'),
+      B('bullet', 'Toque no <b>＋</b> da barra de baixo para adicionar títulos, tarefas, listas, fotos e subpáginas.'),
+      B('bullet', 'Enquanto escreve, a barra acima do teclado tem atalhos: ＋ bloco, <b>Aa</b> transformar, tarefa, lista, negrito, itálico, destaque e mover.'),
+      B('bullet', 'Toque no <b>⋮⋮</b> à esquerda de um bloco para transformar, mover, colorir ou apagar. Arraste para reordenar.'),
       B('bullet', 'Selecione um texto para aplicar <b>negrito</b>, <i>itálico</i>, <mark>destaque</mark> ou link.'),
+      B('bullet', 'Deslize da borda esquerda para abrir suas páginas.'),
+      B('p', 'No teclado do computador também funcionam o comando <code>/</code> e atalhos como <code>#</code>, <code>-</code>, <code>[]</code> e <code>---</code>.'),
       B('toggle', 'Como instalar no iPhone', {
         open: false,
         body: 'No Safari, toque em Compartilhar → “Adicionar à Tela de Início”. O app abre em tela cheia e funciona sem internet.',
@@ -94,6 +200,7 @@
       B('quote', 'Faça backups em Ajustes → Exportar. Seus dados não saem do aparelho.'),
     ];
     db.settings.expanded[welcome] = true;
+    db.settings.pristine = true;
     return db;
   }
 
@@ -160,7 +267,7 @@
   const TEXT_TYPES = new Set(['p', 'h1', 'h2', 'h3', 'todo', 'bullet', 'number', 'toggle', 'quote', 'callout', 'code']);
   const LIST_TYPES = new Set(['todo', 'bullet', 'number', 'toggle']);
   const PLACEHOLDER = {
-    p: isTouch() ? 'Toque em ＋ ou digite “/” para comandos' : 'Digite “/” para comandos',
+    p: isTouch() ? 'Escreva algo ou toque em ＋' : 'Digite “/” para comandos',
     h1: 'Título 1', h2: 'Título 2', h3: 'Título 3', todo: 'Tarefa', bullet: 'Lista', number: 'Lista',
     toggle: 'Alternável', quote: 'Citação', callout: 'Escreva algo…', code: '',
   };
@@ -181,10 +288,10 @@
     { group: 'Mídia', type: 'image', ic: '🖼', name: 'Imagem', desc: 'Foto da galeria ou câmera', kw: 'imagem foto image' },
     { group: 'Mídia', type: 'code', ic: '</>', name: 'Código', desc: 'Bloco de código', kw: 'codigo code' },
   ];
-  const TURN_INTO = COMMANDS.filter((c) => TEXT_TYPES.has(c.type));
 
   // ============ DOM dos blocos ============
   const editor = $('#editor');
+  let lastFocusedBlock = null;
 
   function blockEl(b) {
     const el = document.createElement('div');
@@ -290,7 +397,7 @@
       }
       case 'image': {
         const img = document.createElement('img');
-        img.src = b.src || '';
+        if (b.img) { img.dataset.img = b.img; img.className = 'loading'; } else img.src = b.src || '';
         img.alt = plain(b.caption) || 'imagem';
         img.loading = 'lazy';
         main.appendChild(img);
@@ -325,7 +432,11 @@
     if (type === 'toggle') { b.open = el.dataset.open === '1'; b.body = sanitize($('.tbody', el).innerHTML); }
     if (type === 'callout') b.icon = $('.callout-ic', el).textContent;
     if (type === 'page') b.pageId = el.dataset.page;
-    if (type === 'image') { b.src = $('img', el).getAttribute('src'); b.caption = sanitize($('.caption', el).innerHTML); }
+    if (type === 'image') {
+      const img = $('img', el);
+      if (img.dataset.img) b.img = img.dataset.img; else b.src = img.getAttribute('src');
+      b.caption = sanitize($('.caption', el).innerHTML);
+    }
     return b;
   }
   const collectBlocks = () => $$('.block', editor).map(readBlock);
@@ -482,7 +593,9 @@
   editor.addEventListener('paste', onPaste);
   editor.addEventListener('focusin', (e) => {
     $$('.block.focus', editor).forEach((b) => b.classList.remove('focus'));
-    blockOf(e.target)?.classList.add('focus');
+    const fb = blockOf(e.target);
+    fb?.classList.add('focus');
+    if (fb) lastFocusedBlock = fb;
     updateKbar();
   });
   editor.addEventListener('focusout', () => setTimeout(() => {
@@ -493,6 +606,7 @@
   editor.addEventListener('click', (e) => {
     const el = blockOf(e.target);
     if (!el) return;
+    if (e.target.closest('.check, .tg-arrow, .callout-ic')) db.settings.pristine = false;
     if (e.target.closest('.check')) {
       el.dataset.checked = el.dataset.checked === '1' ? '0' : '1';
       scheduleSave();
@@ -611,6 +725,7 @@
   ];
 
   function onInput(e) {
+    db.settings.pristine = false;
     const c = e.target;
     const el = blockOf(c);
     if (!el) return;
@@ -783,65 +898,141 @@
     const el = slash.el;
     removeSlashText();
     closeSlash();
+    addBlock(cmd.type, el);
+  }
+
+  // insere um bloco do tipo escolhido depois de "el" (ou transforma "el", se estiver vazio)
+  function addBlock(type, el, opts = {}) {
+    if (!currentId) return;
+    if (!el || !el.isConnected) el = editor.lastElementChild;
     const c = contentOf(el);
-    const empty = c && !plain(c.innerHTML) && !c.querySelector('img');
-    if (cmd.type === 'page') {
+    const empty = !!c && el.dataset.type !== 'code' && !plain(c.innerHTML) && !c.querySelector('img');
+    if (type === 'page') {
       const pid = mkPage(currentId);
       const b = B('page', '', { pageId: pid });
-      if (empty) { const nel = blockEl(b); el.replaceWith(nel); } else insertAfter(el, b, false);
+      if (empty) el.replaceWith(blockEl(b)); else insertAfter(el, b, false);
       flush();
       renderSidebar();
       openPage(pid, { focusTitle: true });
       return;
     }
-    if (cmd.type === 'image') {
-      pickImage(el, empty);
-      return;
-    }
-    if (cmd.type === 'divider') {
+    if (type === 'image') { pickImage(el, empty, opts.camera); return; }
+    if (type === 'divider') {
       const target = empty ? changeType(el, 'divider', { focus: false }) : insertAfter(el, B('divider'), false);
       insertAfter(target, B('p'));
       return;
     }
-    if (empty) changeType(el, cmd.type);
+    if (empty) changeType(el, type);
     else {
-      const nb = B(cmd.type);
-      if (cmd.type === 'toggle') { nb.open = true; nb.body = ''; }
-      if (cmd.type === 'callout') nb.icon = '💡';
+      const nb = B(type);
+      if (type === 'toggle') { nb.open = true; nb.body = ''; }
+      if (type === 'callout') nb.icon = '💡';
       insertAfter(el, nb);
     }
   }
 
-  // ============ imagens ============
-  let imgTarget = null, imgReplace = false;
-  function pickImage(el, replace) {
-    imgTarget = el; imgReplace = replace;
-    const inp = $('#fileImg');
-    inp.value = '';
-    inp.click();
+  // ============ seletor de blocos com botões ============
+  const PICKER = [
+    ['Texto', [['p', 'Aa', 'Texto'], ['h1', 'H1', 'Título'], ['h2', 'H2', 'Subtítulo'], ['h3', 'H3', 'Tópico']]],
+    ['Listas', [['todo', '☑︎', 'Tarefa'], ['bullet', '•', 'Marcadores'], ['number', '1.', 'Numerada'], ['toggle', '▸', 'Alternável']]],
+    ['Destaques', [['callout', '💡', 'Destaque'], ['quote', '❝', 'Citação'], ['code', '</>', 'Código'], ['divider', '—', 'Divisória']]],
+    ['Mídia e páginas', [['image', '🖼', 'Foto'], ['camera', '📷', 'Câmera'], ['page', '📄', 'Subpágina']]],
+  ];
+
+  function blockPicker(ref, mode = 'add') {
+    if (!currentId) return;
+    const el = ref && ref.isConnected ? ref : (activeBlock() || editor.lastElementChild);
+    const canTurn = el && TEXT_TYPES.has(el.dataset.type);
+    const groups = mode === 'turn'
+      ? [['Transformar em', PICKER.slice(0, 3).flatMap(([, g]) => g).filter(([t]) => TEXT_TYPES.has(t))]]
+      : PICKER;
+    const html = `<div class="sheet-title">${mode === 'turn' ? 'Transformar bloco' : 'Adicionar bloco'}</div>` + groups.map(([g, items]) => `
+      <div class="pick-label">${esc(g)}</div>
+      <div class="pick-grid">${items.map(([t, ic, name]) => `<button type="button" class="tile ${mode === 'turn' && el?.dataset.type === t ? 'on' : ''}" data-t="${t}"><span class="tile-ic">${esc(ic)}</span><span>${esc(name)}</span></button>`).join('')}</div>`).join('')
+      + (mode === 'add' && canTurn ? '<button type="button" class="sheet-item" data-turn="1"><span class="si-ic">↻</span>Transformar o bloco atual…</button>' : '');
+    const panel = openSheet(null, [{ html }]);
+    panel.onclick = (e) => {
+      if (e.target.closest('[data-turn]')) { closeSheet(); blockPicker(el, 'turn'); return; }
+      const t = e.target.closest('.tile')?.dataset.t;
+      if (!t) return;
+      closeSheet();
+      if (mode === 'turn') changeType(el, t);
+      else if (t === 'camera') addBlock('image', el, { camera: true });
+      else addBlock(t, el);
+    };
   }
-  $('#fileImg').addEventListener('change', (e) => {
-    const f = e.target.files?.[0];
-    if (f) addImageFile(f, imgTarget, imgReplace);
+
+  // ============ comece com / modelos ============
+  const quick = $('#quick');
+  function updateQuickStart() {
+    const blocks = editor.children;
+    const show = !!currentId && blocks.length === 1 && blocks[0].dataset.type === 'p' && !plain(contentOf(blocks[0])?.innerHTML || '');
+    if (quick.hidden === show) quick.hidden = !show;
+  }
+  const today = () => new Intl.DateTimeFormat('pt-BR', { weekday: 'long', day: 'numeric', month: 'long' }).format(new Date());
+  const TEMPLATES = {
+    diario: () => ({ title: 'Diário · ' + new Date().toLocaleDateString('pt-BR'), icon: '📔', blocks: [
+      B('callout', today(), { icon: '☀️' }), B('h3', 'Como estou me sentindo'), B('p'),
+      B('h3', 'Três coisas pelas quais sou grato'), B('number'), B('number'), B('number'),
+      B('h3', 'Prioridades de hoje'), B('todo'), B('todo'), B('h3', 'Notas'), B('p')] }),
+    semana: () => ({ title: 'Semana', icon: '🗓', blocks: ['Segunda', 'Terça', 'Quarta', 'Quinta', 'Sexta', 'Fim de semana']
+      .flatMap((d) => [B('h3', d), B('todo')]) }),
+    reuniao: () => ({ title: 'Reunião', icon: '👥', blocks: [
+      B('callout', `<b>Data:</b> ${new Date().toLocaleDateString('pt-BR')} · <b>Participantes:</b> `, { icon: '📅' }),
+      B('h2', 'Pauta'), B('bullet'), B('h2', 'Anotações'), B('p'), B('h2', 'Próximos passos'), B('todo')] }),
+    compras: () => ({ title: 'Lista de compras', icon: '🛒', blocks: [
+      B('h3', 'Mercado'), B('todo'), B('h3', 'Feira'), B('todo'), B('h3', 'Farmácia'), B('todo')] }),
+  };
+  quick.addEventListener('click', (e) => {
+    const b = e.target.closest('button');
+    const p = db.pages[currentId];
+    if (!b || !p) return;
+    const first = editor.firstElementChild;
+    if (b.dataset.q) { addBlock(b.dataset.q, first); updateQuickStart(); return; }
+    const tpl = TEMPLATES[b.dataset.tpl]?.();
+    if (!tpl) return;
+    if (!p.title) p.title = tpl.title;
+    if (!p.icon) p.icon = tpl.icon;
+    p.blocks = tpl.blocks;
+    persist();
+    renderHead(); renderEditor(); renderSidebar(); renderCrumbs();
+    const fc = $$('.content', editor).find((c) => !plain(c.innerHTML));
+    if (fc) placeCaret(fc, true);
   });
-  async function addImageFile(file, ref, replace = false) {
-    try {
-      const src = await compressImage(file);
-      const b = B('image', '', { src, caption: '' });
-      if (replace && ref) {
-        const nel = blockEl(b);
-        ref.replaceWith(nel);
-        insertAfter(nel, B('p'), false);
-      } else {
-        const nel = insertAfter(ref || editor.lastElementChild, b, false);
-        if (!nel.nextElementSibling) insertAfter(nel, B('p'), false);
-      }
-      scheduleSave();
-    } catch (err) {
-      toast('Não foi possível carregar a imagem.');
-    }
+
+  // ============ imagens ============
+  const imgCache = new Map();
+  async function imageURL(id) {
+    if (!id) return '';
+    if (imgCache.has(id)) return imgCache.get(id);
+    let blob = null;
+    try { blob = useLS ? null : await idb.get('images', id); } catch {}
+    if (!blob) blob = await downloadImage(id);
+    if (!blob) return '';
+    const url = URL.createObjectURL(blob);
+    imgCache.set(id, url);
+    return url;
   }
-  function compressImage(file, max = 1400, q = 0.82) {
+  function hydrateImages(root = editor) {
+    $$('img[data-img]', root).forEach(async (img) => {
+      if (img.dataset.loaded === img.dataset.img) return;
+      const u = await imageURL(img.dataset.img);
+      if (u) { img.src = u; img.dataset.loaded = img.dataset.img; img.classList.remove('loading'); }
+      else img.classList.add('missing');
+    });
+  }
+  // guarda a foto e devolve os campos do bloco ({img} ou, sem IndexedDB, {src})
+  async function storeImage(file, max = 1400, q = 0.82) {
+    const cv = await drawScaled(file, max);
+    if (useLS) return { src: cv.toDataURL('image/jpeg', q) };
+    const blob = await new Promise((r) => cv.toBlob(r, 'image/jpeg', q));
+    const id = uid();
+    await idb.put('images', id, blob);
+    imgCache.set(id, URL.createObjectURL(blob));
+    syncSoon();
+    return { img: id };
+  }
+  function drawScaled(file, max) {
     return new Promise((res, rej) => {
       const url = URL.createObjectURL(file);
       const img = new Image();
@@ -852,11 +1043,44 @@
         cv.height = Math.round(img.height * k);
         cv.getContext('2d').drawImage(img, 0, 0, cv.width, cv.height);
         URL.revokeObjectURL(url);
-        res(cv.toDataURL('image/jpeg', q));
+        res(cv);
       };
       img.onerror = rej;
       img.src = url;
     });
+  }
+
+  let imgTarget = null, imgReplace = false;
+  function pickImage(el, replace, camera = false) {
+    imgTarget = el; imgReplace = replace;
+    const inp = $('#fileImg');
+    inp.value = '';
+    if (camera) inp.setAttribute('capture', 'environment'); else inp.removeAttribute('capture');
+    inp.click();
+  }
+  $('#fileImg').addEventListener('change', (e) => {
+    const f = e.target.files?.[0];
+    if (f) addImageFile(f, imgTarget, imgReplace);
+  });
+  async function addImageFile(file, ref, replace = false) {
+    try {
+      const fields = await storeImage(file);
+      const b = B('image', '', { ...fields, caption: '' });
+      if (replace && ref && ref.isConnected) {
+        const nel = blockEl(b);
+        ref.replaceWith(nel);
+        if (!nel.nextElementSibling) insertAfter(nel, B('p'), false);
+      } else {
+        const anchor = ref && ref.isConnected ? ref : editor.lastElementChild;
+        const nel = insertAfter(anchor, b, false);
+        if (!nel.nextElementSibling) insertAfter(nel, B('p'), false);
+      }
+      hydrateImages();
+      scheduleSave();
+    } catch (err) {
+      console.error(err);
+      toast('Não foi possível carregar a imagem.');
+    }
   }
 
   // ============ alça: toque = menu, arrastar = mover ============
@@ -948,7 +1172,7 @@
       { ic: '⧉', label: 'Duplicar', run: () => duplicateBlock(el) },
       { ic: '↑', label: 'Mover para cima', run: () => moveBlock(el, -1) },
       { ic: '↓', label: 'Mover para baixo', run: () => moveBlock(el, 1) },
-      { ic: '＋', label: 'Inserir bloco abaixo', run: () => { const n = insertAfter(el, B('p')); openSlash(n, 'insert'); } },
+      { ic: '＋', label: 'Inserir bloco abaixo', run: () => blockPicker(el) },
     );
     if (el.dataset.type === 'page') items.push({ ic: '↗', label: 'Abrir página', run: () => alive(el.dataset.page) && openPage(el.dataset.page) });
     if (el.dataset.type === 'image') items.push({ ic: '🖼', label: 'Trocar imagem', run: () => pickImage(el, true) });
@@ -979,9 +1203,7 @@
     clear.observe(sheet, { attributes: true, attributeFilter: ['hidden'] });
   }
 
-  function turnIntoMenu(el) {
-    openSheet('Transformar em', TURN_INTO.map((c) => ({ ic: c.ic, label: c.name, run: () => changeType(el, c.type, { focus: !isTouch() }) })));
-  }
+  function turnIntoMenu(el) { blockPicker(el, 'turn'); }
 
   // ============ barra do teclado (iPhone) ============
   const kbar = $('#kbar');
@@ -990,6 +1212,7 @@
     const a = document.activeElement;
     const show = isTouch() && a && editor.contains(a) && a.isContentEditable;
     kbar.hidden = !show;
+    document.body.classList.toggle('kb', !!show);
     if (show) positionKbar();
   }
   function positionKbar() {
@@ -1008,16 +1231,13 @@
     if (k === 'done') { document.activeElement?.blur(); kbar.hidden = true; return; }
     if (!el) return;
     switch (k) {
-      case 'add': {
-        const c = contentOf(el);
-        if (c && document.activeElement === c && !plain(c.innerHTML)) openSlash(el, 'insert');
-        else { const n = insertAfter(el, B('p')); openSlash(n, 'insert'); }
-        break;
-      }
+      case 'add': blockPicker(el); break;
+      case 'turn': if (TEXT_TYPES.has(el.dataset.type)) blockPicker(el, 'turn'); break;
       case 'todo': case 'bullet': case 'h2':
         if (TEXT_TYPES.has(el.dataset.type)) changeType(el, el.dataset.type === k ? 'p' : k);
         break;
-      case 'bold': case 'italic': document.execCommand(k); break;
+      case 'bold': case 'italic': document.execCommand(k); scheduleSave(); break;
+      case 'mark': wrapSelection('mark'); scheduleSave(); break;
       case 'up': moveBlock(el, -1); break;
       case 'down': moveBlock(el, 1); break;
     }
@@ -1117,13 +1337,16 @@
     }
   });
   titleEl.addEventListener('input', () => {
+    db.settings.pristine = false;
     if (titleEl.innerHTML === '<br>') titleEl.innerHTML = '';
     const p = db.pages[currentId];
     if (!p) return;
     p.title = titleEl.textContent.replace(/\n/g, ' ');
     document.title = titleOf(p) + ' · Notas';
-    renderSidebar();
-    renderCrumbs();
+    // atualiza só os textos (sem redesenhar o menu inteiro a cada letra)
+    $$(`.tree-row[data-id="${p.id}"] .t-title`).forEach((t) => { t.textContent = titleOf(p); });
+    const crumb = $(`#crumbs button[data-id="${p.id}"]`);
+    if (crumb) crumb.textContent = `${iconOf(p)} ${titleOf(p)}`;
     scheduleSave();
   });
   titleEl.addEventListener('paste', (e) => {
@@ -1172,7 +1395,8 @@
         inp.type = 'file'; inp.accept = 'image/*';
         inp.onchange = async () => {
           if (!inp.files[0]) return;
-          p.cover = `url("${await compressImage(inp.files[0], 1600, .78)}")`;
+          const f = await storeImage(inp.files[0], 1600, 0.78);
+          p.cover = f.img ? 'img:' + f.img : `url("${f.src}")`;
           renderHead(); flush();
         };
         inp.click();
@@ -1228,9 +1452,12 @@
       ancestors(currentId).forEach((a) => { db.settings.expanded[a.id] = true; });
       history.replaceState(null, '', '#' + currentId);
     }
+    lastFocusedBlock = null;
     persist();
     render();
     $('#scroller').scrollTop = 0;
+    const pg = $('#page');
+    pg.classList.remove('enter'); void pg.offsetWidth; pg.classList.add('enter');
     if (isMobile()) document.body.classList.remove('sb-open');
     if (currentId && (opts.focusTitle || !db.pages[currentId].title)) {
       if (!isTouch() || opts.focusTitle) placeCaret(titleEl, true);
@@ -1284,8 +1511,9 @@
     const p = db.pages[id];
     if (!p) return;
     detach(id);
-    [id, ...descendants(id)].forEach((d) => delete db.pages[d]);
+    [id, ...descendants(id)].forEach((d) => { delete db.pages[d]; sigs.delete(d); delete db.sync.dirty[d]; db.sync.tomb[d] = Date.now(); });
     persist();
+    syncSoon();
   }
 
   function duplicatePage(id, parent) {
@@ -1389,9 +1617,11 @@
     $('#btnAddCover').hidden = !!p.cover;
     const cv = $('#cover');
     cv.classList.toggle('has', !!p.cover);
-    cv.style.background = p.cover || '';
-    cv.style.backgroundSize = 'cover';
-    cv.style.backgroundPosition = 'center';
+    if (p.cover?.startsWith('img:')) {
+      const id = p.cover.slice(4);
+      cv.style.background = 'var(--bg-hover)';
+      imageURL(id).then((u) => { if (u && db.pages[currentId]?.cover === p.cover) cv.style.background = `center / cover no-repeat url("${u}")`; });
+    } else cv.style.background = p.cover ? `center / cover no-repeat ${p.cover}` : '';
     $('#page').classList.toggle('full', !!p.full);
     const fav = $('#btnFav');
     fav.textContent = p.favorite ? '★' : '☆';
@@ -1405,7 +1635,10 @@
     const frag = document.createDocumentFragment();
     blocks.forEach((b) => frag.appendChild(blockEl(b)));
     editor.appendChild(frag);
+    editor.dataset.page = currentId;
     renumber();
+    hydrateImages();
+    updateQuickStart();
   }
 
   function renderCrumbs() {
@@ -1546,31 +1779,52 @@
   function openSettings() {
     if (currentId) flush();
     const t = db.settings.theme || 'auto';
-    const size = new Blob([localStorage.getItem(KEY) || '']).size;
     const count = Object.values(db.pages).filter((p) => !p.trashed).length;
     const body = openModal('Ajustes', `
+      <button class="set-row account-row" data-act="account" type="button">
+        <span class="avatar">${sync.user ? esc((sync.user.email || '?')[0].toUpperCase()) : '☁︎'}</span>
+        <span class="s-txt">${sync.user ? esc(sync.user.email) : 'Entrar ou criar conta'}<small>${esc(syncLabel())}</small></span>
+        <span class="chev-r">›</span></button>
       <div class="set-row"><div class="s-txt">Tema</div>
         <div class="seg">${[['auto', 'Auto'], ['light', 'Claro'], ['dark', 'Escuro']].map(([v, l]) => `<button type="button" data-theme="${v}" class="${t === v ? 'on' : ''}">${l}</button>`).join('')}</div></div>
-      <div class="set-row"><div class="s-txt">Backup<small>Salva todas as páginas num arquivo .json</small></div><button class="btn" data-act="export" type="button">Exportar</button></div>
+      <div class="set-row"><div class="s-txt">Backup<small>Salva páginas e fotos num arquivo .json</small></div><button class="btn" data-act="export" type="button">Exportar</button></div>
       <div class="set-row"><div class="s-txt">Restaurar backup<small>Substitui os dados atuais</small></div><button class="btn" data-act="import" type="button">Importar</button></div>
-      <div class="set-row"><div class="s-txt">Armazenamento<small>${count} página(s) · ${(size / 1024).toFixed(0)} KB usados neste aparelho</small></div></div>
+      <div class="set-row"><div class="s-txt">Armazenamento<small id="storageInfo">${count} página(s)</small></div></div>
       <div class="set-row"><div class="s-txt">Instalar no iPhone<small>Safari → Compartilhar → “Adicionar à Tela de Início”</small></div></div>
-      <div class="set-row"><div class="s-txt">Apagar tudo<small>Remove todas as páginas deste aparelho</small></div><button class="btn danger" data-act="reset" type="button">Apagar</button></div>`);
+      <div class="set-row"><div class="s-txt">Apagar tudo<small>Remove as páginas deste aparelho${sync.user ? ' (a conta não é afetada)' : ''}</small></div><button class="btn danger" data-act="reset" type="button">Apagar</button></div>`);
+    navigator.storage?.estimate?.().then((e) => {
+      const el = $('#storageInfo', body);
+      if (el && e.usage != null) el.textContent = `${count} página(s) · ${(e.usage / 1048576).toFixed(1)} MB usados neste aparelho`;
+    });
     body.onclick = (e) => {
-      const th = e.target.closest('[data-theme]')?.dataset.theme;
+      const th = e.target.closest('.seg [data-theme]')?.dataset.theme;
       if (th) { db.settings.theme = th; applyTheme(); persist(); $$('[data-theme]', body).forEach((b) => b.classList.toggle('on', b.dataset.theme === th)); return; }
       const act = e.target.closest('[data-act]')?.dataset.act;
-      if (act === 'export') exportJson();
+      if (act === 'account') openAccount();
+      else if (act === 'export') exportJson();
       else if (act === 'import') { $('#fileJson').value = ''; $('#fileJson').click(); }
       else if (act === 'reset' && confirm('Apagar TODAS as páginas deste aparelho? Isso não pode ser desfeito.')) {
-        localStorage.removeItem(KEY);
-        db = seed();
-        currentId = null;
-        persist();
+        resetLocal();
         closeModal();
-        openPage(db.root[0]);
       }
     };
+  }
+
+  async function resetLocal() {
+    const keepUser = db?.sync?.user;
+    try { localStorage.removeItem(KEY); if (!useLS) await idb.clear('images'); } catch {}
+    imgCache.clear();
+    db = normalize(seed());
+    if (sync.user && keepUser) {
+      // continua conectado: baixa tudo da conta de novo
+      db.sync.user = keepUser;
+      db.root = []; db.pages = {};
+    }
+    resetSigs();
+    currentId = null;
+    await persistNow();
+    if (sync.user) await syncNow();
+    openPage(db.root.find(alive) || null);
   }
 
   async function shareOrDownload(name, text, mime) {
@@ -1587,10 +1841,29 @@
     setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
   }
 
-  function exportJson() {
+  const blobToDataURL = (blob) => new Promise((res) => { const r = new FileReader(); r.onload = () => res(r.result); r.readAsDataURL(blob); });
+  function imageIdsOf(p) {
+    const ids = (p.blocks || []).filter((b) => b.type === 'image' && b.img).map((b) => b.img);
+    if (p.cover?.startsWith('img:')) ids.push(p.cover.slice(4));
+    return ids;
+  }
+
+  async function exportJson() {
     flush();
+    toast('Preparando backup…');
+    const images = {};
+    for (const p of Object.values(db.pages)) {
+      for (const id of imageIdsOf(p)) {
+        if (images[id]) continue;
+        let blob = null;
+        try { blob = await idb.get('images', id); } catch {}
+        if (!blob) blob = await downloadImage(id);
+        if (blob) images[id] = await blobToDataURL(blob);
+      }
+    }
+    const { sync: _omit, ...data } = db;
     const d = new Date().toISOString().slice(0, 10);
-    shareOrDownload(`notas-backup-${d}.json`, JSON.stringify({ app: 'notas', version: 1, exported: Date.now(), db }, null, 1), 'application/json');
+    shareOrDownload(`notas-backup-${d}.json`, JSON.stringify({ app: 'notas', version: 2, exported: Date.now(), db: data, images }), 'application/json');
   }
 
   $('#fileJson').addEventListener('change', async (e) => {
@@ -1600,19 +1873,390 @@
       const data = JSON.parse(await f.text());
       const nd = data.db || data;
       if (!nd.pages || !Array.isArray(nd.root)) throw new Error('formato');
-      if (!confirm('Substituir todas as páginas atuais pelo backup?')) return;
-      nd.settings ||= {}; nd.settings.expanded ||= {};
-      db = nd;
+      if (!confirm('Substituir todas as páginas atuais pelo backup?' + (sync.user ? ' As páginas também serão enviadas para a sua conta.' : ''))) return;
+      for (const [id, url] of Object.entries(data.images || {})) {
+        if (!useLS) await idb.put('images', id, await (await fetch(url)).blob());
+      }
+      if (!useLS) await migrateImages(nd);
+      const oldSync = db.sync;
+      // páginas que existiam e não estão no backup viram "apagadas" na conta
+      const tomb = { ...oldSync.tomb };
+      Object.keys(db.pages).forEach((id) => { if (!nd.pages[id]) tomb[id] = Date.now(); });
+      db = normalize(nd);
+      db.sync = { ...oldSync, tomb, dirty: {} };
+      fixTree();
+      sigs.clear();
+      persist(); // marca tudo como alterado e sincroniza
       currentId = null;
-      persist();
       closeModal();
       applyTheme();
       openPage(db.settings.last && alive(db.settings.last) ? db.settings.last : db.root.find(alive));
       toast('Backup restaurado');
     } catch (err) {
+      console.error(err);
       toast('Arquivo inválido.');
     }
   });
+
+  // ============ conta e sincronização (Supabase) ============
+  const SB_KEY = 'notas.supabase';
+  const sync = { client: null, user: null, running: false, again: false, timer: null, state: 'off', error: '' };
+
+  function sbConfig() {
+    let c = {};
+    try { c = JSON.parse(localStorage.getItem(SB_KEY) || '{}'); } catch {}
+    const g = window.NOTAS_CONFIG || {};
+    return { url: (c.url || g.supabaseUrl || '').trim(), key: (c.key || g.supabaseAnonKey || '').trim(), custom: !!c.url };
+  }
+
+  function loadScript(src) {
+    return new Promise((res, rej) => {
+      if (window.supabase?.createClient) return res();
+      const sc = document.createElement('script');
+      sc.src = src; sc.onload = res; sc.onerror = rej;
+      document.head.appendChild(sc);
+    });
+  }
+
+  async function initSync() {
+    const cfg = sbConfig();
+    sync.client = null; sync.user = null;
+    if (!cfg.url || !cfg.key) { setSyncState('off'); return; }
+    try {
+      await loadScript('vendor/supabase.js');
+      sync.client = window.supabase.createClient(cfg.url, cfg.key, {
+        auth: { persistSession: true, autoRefreshToken: true, storageKey: 'notas.auth', detectSessionInUrl: true },
+      });
+      const { data } = await sync.client.auth.getSession();
+      sync.user = data.session?.user || null;
+      sync.client.auth.onAuthStateChange((ev, session) => {
+        const was = sync.user?.id;
+        sync.user = session?.user || null;
+        setSyncState(sync.user ? 'idle' : 'out');
+        // não chamar o Supabase dentro deste callback; agenda para depois
+        if (sync.user && sync.user.id !== was) setTimeout(syncNow, 0);
+        if (ev === 'PASSWORD_RECOVERY') setTimeout(askNewPassword, 300);
+      });
+      setSyncState(sync.user ? 'idle' : 'out');
+      if (sync.user) syncNow();
+    } catch (e) {
+      console.error(e);
+      setSyncState('error', 'Não foi possível conectar ao servidor.');
+    }
+  }
+
+  async function askNewPassword() {
+    const pw = prompt('Digite a nova senha (mínimo 6 caracteres):');
+    if (!pw) return;
+    const { error } = await sync.client.auth.updateUser({ password: pw });
+    toast(error ? traduz(error.message) : 'Senha alterada.');
+  }
+
+  function syncLabel() {
+    switch (sync.state) {
+      case 'off': return 'Notas salvas só neste aparelho';
+      case 'out': return 'Entre para salvar as notas na nuvem';
+      case 'syncing': return 'Sincronizando…';
+      case 'offline': return 'Sem internet · salvo no aparelho';
+      case 'error': return sync.error || 'Erro ao sincronizar';
+      case 'ok': return 'Sincronizado ' + (db.sync.last ? 'às ' + new Date(db.sync.last).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' }) : '');
+      default: return 'Conectado';
+    }
+  }
+
+  function setSyncState(state, error = '') {
+    sync.state = state;
+    sync.error = error;
+    const badge = $('#syncBadge');
+    if (badge) {
+      badge.dataset.state = state;
+      badge.title = syncLabel();
+      $('.sync-txt', badge).textContent = state === 'off' || state === 'out' ? 'Entrar' : state === 'syncing' ? 'Sincronizando' : state === 'offline' ? 'Offline' : state === 'error' ? 'Erro' : 'Na nuvem';
+    }
+    $('#navAccount')?.setAttribute('data-state', state);
+  }
+
+  function syncSoon(ms = 1500) {
+    if (!sync.user) return;
+    clearTimeout(sync.timer);
+    sync.timer = setTimeout(syncNow, ms);
+  }
+
+  async function downloadImage(id) {
+    if (!sync.client || !sync.user || !navigator.onLine) return null;
+    try {
+      const { data, error } = await sync.client.storage.from('notas').download(`${sync.user.id}/${id}`);
+      if (error || !data) return null;
+      if (!useLS) await idb.put('images', id, data);
+      db.sync.uploaded[id] = 1;
+      return data;
+    } catch { return null; }
+  }
+
+  const chunk = (a, n) => { const out = []; for (let i = 0; i < a.length; i += n) out.push(a.slice(i, i + n)); return out; };
+  const editingNow = () => editor.contains(document.activeElement) || document.activeElement === titleEl;
+
+  async function syncNow() {
+    if (!sync.client || !sync.user) return;
+    if (!navigator.onLine) { setSyncState('offline'); return; }
+    if (sync.running) { sync.again = true; return; }
+    sync.running = true;
+    clearTimeout(sync.timer);
+    setSyncState('syncing');
+    const uidUser = sync.user.id;
+    let touchedTree = false, touchedCurrent = false;
+    try {
+      if (currentId && editor.dataset.page === currentId) {
+        db.pages[currentId].blocks = collectBlocks();
+        stamp();
+      }
+      const T = () => sync.client.from('notas_docs');
+      const { data: rows, error } = await T().select('id,updated,deleted');
+      if (error) throw error;
+
+      // primeira vez desta conta neste aparelho
+      if (db.sync.user !== uidUser) {
+        if (rows.length && db.settings.pristine) {
+          // aparelho novo, só com a página de boas-vindas: usa o que está na conta
+          db.pages = {}; db.root = []; sigs.clear(); db.metaUpdated = 0;
+        }
+        db.sync = { user: uidUser, dirty: {}, tomb: {}, uploaded: {} };
+        Object.keys(db.pages).forEach((id) => { db.sync.dirty[id] = 1; });
+        if (db.root.length) db.sync.dirty.__meta = 1;
+        touchedTree = true;
+      }
+
+      const remote = new Map(rows.map((r) => [r.id, r]));
+      const fetchIds = [];
+      for (const r of rows) {
+        if (r.id === '__meta') {
+          if (r.updated > db.metaUpdated) fetchIds.push(r.id);
+          else if (r.updated < db.metaUpdated) db.sync.dirty.__meta = 1;
+          continue;
+        }
+        const local = db.pages[r.id];
+        if (r.deleted) {
+          if (local && (local.updated || 0) <= r.updated) {
+            delete db.pages[r.id]; sigs.delete(r.id); delete db.sync.dirty[r.id];
+            touchedTree = true;
+            if (r.id === currentId) touchedCurrent = true;
+          } else if (local) db.sync.dirty[r.id] = 1;
+          delete db.sync.tomb[r.id];
+          continue;
+        }
+        if (db.sync.tomb[r.id]) continue;
+        if (!local || r.updated > (local.updated || 0)) {
+          if (local && r.id === currentId && editingNow()) { sync.again = true; continue; }
+          fetchIds.push(r.id);
+        } else if (r.updated < local.updated) db.sync.dirty[r.id] = 1;
+      }
+      for (const id of Object.keys(db.pages)) if (!remote.has(id)) db.sync.dirty[id] = 1;
+
+      // baixa o que mudou em outros aparelhos
+      for (const ids of chunk(fetchIds, 100)) {
+        const { data, error: e2 } = await T().select('id,data,updated').in('id', ids);
+        if (e2) throw e2;
+        for (const r of data) {
+          if (r.id === '__meta') {
+            db.root = Array.isArray(r.data?.root) ? r.data.root : db.root;
+            db.metaUpdated = r.updated;
+            delete db.sync.dirty.__meta;
+          } else if (r.data) {
+            const local = db.pages[r.id];
+            if (local && (local.updated || 0) > r.updated) continue; // mudou aqui enquanto baixava
+            db.pages[r.id] = { ...r.data, updated: r.updated };
+            sigs.set(r.id, sigOf(db.pages[r.id]));
+            delete db.sync.dirty[r.id];
+            if (r.id === currentId) touchedCurrent = true;
+          }
+          touchedTree = true;
+        }
+      }
+      if (touchedTree) {
+        fixTree();
+        // a árvore consertada pode ter mudado páginas: marca e envia
+        stamp();
+      }
+
+      // envia o que mudou aqui
+      const pushed = {};
+      const up = [];
+      for (const id of Object.keys(db.sync.dirty)) {
+        if (id === '__meta') { up.push({ user_id: uidUser, id, data: { root: db.root }, updated: db.metaUpdated || Date.now(), deleted: false }); pushed[id] = db.metaUpdated; continue; }
+        const p = db.pages[id];
+        if (!p) { delete db.sync.dirty[id]; continue; }
+        up.push({ user_id: uidUser, id, data: p, updated: p.updated, deleted: false });
+        pushed[id] = p.updated;
+      }
+      for (const [id, ts] of Object.entries(db.sync.tomb)) {
+        up.push({ user_id: uidUser, id, data: null, updated: ts, deleted: true });
+      }
+      for (const part of chunk(up, 40)) {
+        const { error: e3 } = await T().upsert(part, { onConflict: 'user_id,id' });
+        if (e3) throw e3;
+        for (const r of part) {
+          if (r.deleted) delete db.sync.tomb[r.id];
+          else if (r.id === '__meta' ? db.metaUpdated === pushed[r.id] : db.pages[r.id]?.updated === pushed[r.id]) delete db.sync.dirty[r.id];
+        }
+      }
+
+      // envia fotos que ainda não estão na nuvem
+      for (const p of Object.values(db.pages)) {
+        for (const id of imageIdsOf(p)) {
+          if (db.sync.uploaded[id]) continue;
+          let blob = null;
+          try { blob = useLS ? null : await idb.get('images', id); } catch {}
+          if (!blob) continue;
+          const { error: e4 } = await sync.client.storage.from('notas').upload(`${uidUser}/${id}`, blob, { upsert: true, contentType: blob.type || 'image/jpeg' });
+          if (!e4) db.sync.uploaded[id] = 1;
+          else console.warn('upload', e4);
+        }
+      }
+
+      db.sync.last = Date.now();
+      db.settings.pristine = false;
+      await persistNow();
+      setSyncState('ok');
+      if (touchedTree || touchedCurrent) {
+        if (currentId && !db.pages[currentId]) currentId = null;
+        if (touchedCurrent && !editingNow()) render();
+        else { renderSidebar(); renderCrumbs(); }
+        if (!currentId) openPage(db.settings.last && alive(db.settings.last) ? db.settings.last : db.root.find(alive));
+      }
+    } catch (e) {
+      console.error(e);
+      const msg = String(e.message || e);
+      setSyncState(navigator.onLine ? 'error' : 'offline',
+        /notas_docs|relation|schema cache/i.test(msg) ? 'Servidor sem a tabela “notas_docs” (veja o README)' : traduz(msg));
+    } finally {
+      sync.running = false;
+      if (sync.again) { sync.again = false; syncSoon(3000); }
+    }
+  }
+
+  function traduz(msg) {
+    const m = String(msg || '');
+    if (/Invalid login credentials/i.test(m)) return 'E-mail ou senha incorretos.';
+    if (/Email not confirmed/i.test(m)) return 'Confirme seu e-mail pelo link que enviamos e tente de novo.';
+    if (/already registered|already been registered/i.test(m)) return 'Este e-mail já tem conta. Use “Entrar”.';
+    if (/Password should be at least/i.test(m)) return 'A senha precisa ter pelo menos 6 caracteres.';
+    if (/rate limit|too many/i.test(m)) return 'Muitas tentativas. Espere um pouco e tente de novo.';
+    if (/Failed to fetch|NetworkError|Load failed/i.test(m)) return 'Sem conexão com o servidor.';
+    if (/invalid.*email|Unable to validate email/i.test(m)) return 'E-mail inválido.';
+    return m;
+  }
+
+  function openAccount() {
+    const cfg = sbConfig();
+    if (!cfg.url || !cfg.key) return openServerSetup();
+    if (sync.user) {
+      const body = openModal('Conta', `
+        <div class="acct-card"><span class="avatar big">${esc((sync.user.email || '?')[0].toUpperCase())}</span>
+          <div><b>${esc(sync.user.email)}</b><small>${esc(syncLabel())}</small></div></div>
+        <p class="acct-note">Suas notas ficam salvas na sua conta e aparecem em qualquer aparelho em que você entrar. Sem internet, o app continua funcionando e envia as mudanças depois.</p>
+        <div class="acct-actions">
+          <button class="primary-btn wide" data-act="sync" type="button">Sincronizar agora</button>
+          <button class="btn wide" data-act="logout" type="button">Sair da conta</button>
+          <button class="link-btn" data-act="server" type="button">Servidor</button>
+        </div>`);
+      body.onclick = async (e) => {
+        const act = e.target.closest('[data-act]')?.dataset.act;
+        if (act === 'sync') { await syncNow(); closeModal(); toast(syncLabel()); }
+        else if (act === 'logout') {
+          if (currentId) flush();
+          await syncNow();
+          const wipe = confirm('Remover as notas deste aparelho ao sair?\n\nElas continuam salvas na sua conta. Toque em “Cancelar” para manter uma cópia aqui.');
+          await sync.client.auth.signOut();
+          sync.user = null;
+          setSyncState('out');
+          if (wipe) {
+            db.sync = { dirty: {}, tomb: {}, uploaded: {} };
+            await resetLocal();
+          }
+          closeModal();
+          toast('Você saiu da conta.');
+        } else if (act === 'server') openServerSetup();
+      };
+      return;
+    }
+    let mode = 'login';
+    const draw = () => {
+      const body = openModal(mode === 'login' ? 'Entrar' : 'Criar conta', `
+        <form class="auth" autocomplete="on">
+          <p class="acct-note">${mode === 'login' ? 'Entre para guardar suas notas na nuvem e usar em qualquer aparelho.' : 'Crie uma conta gratuita. Suas notas atuais deste aparelho vão junto.'}</p>
+          <label>E-mail<input name="email" type="email" autocomplete="username" inputmode="email" autocapitalize="off" required></label>
+          <label>Senha<input name="password" type="password" autocomplete="${mode === 'login' ? 'current-password' : 'new-password'}" minlength="6" required></label>
+          <div class="auth-msg" role="status"></div>
+          <button class="primary-btn wide" type="submit">${mode === 'login' ? 'Entrar' : 'Criar conta'}</button>
+          <div class="auth-alt">
+            ${mode === 'login'
+              ? '<button type="button" class="link-btn" data-act="signup">Não tem conta? <b>Criar conta</b></button><button type="button" class="link-btn" data-act="forgot">Esqueci a senha</button>'
+              : '<button type="button" class="link-btn" data-act="login">Já tem conta? <b>Entrar</b></button>'}
+          </div>
+        </form>`);
+      const form = $('form', body), msg = $('.auth-msg', body);
+      setTimeout(() => form.email.focus(), 50);
+      body.onclick = async (e) => {
+        const act = e.target.closest('[data-act]')?.dataset.act;
+        if (act === 'signup' || act === 'login') { mode = act; draw(); }
+        if (act === 'forgot') {
+          if (!form.email.value) { msg.textContent = 'Digite seu e-mail acima primeiro.'; return; }
+          const { error } = await sync.client.auth.resetPasswordForEmail(form.email.value, { redirectTo: location.origin + location.pathname });
+          msg.textContent = error ? traduz(error.message) : 'Enviamos um link para redefinir a senha.';
+        }
+      };
+      form.onsubmit = async (e) => {
+        e.preventDefault();
+        const btn = $('button[type="submit"]', form);
+        btn.disabled = true; msg.textContent = 'Aguarde…';
+        const email = form.email.value.trim(), password = form.password.value;
+        try {
+          if (mode === 'login') {
+            const { error } = await sync.client.auth.signInWithPassword({ email, password });
+            if (error) throw error;
+            closeModal();
+            toast('Bem-vindo! Sincronizando suas notas…');
+          } else {
+            const { data, error } = await sync.client.auth.signUp({ email, password, options: { emailRedirectTo: location.origin + location.pathname } });
+            if (error) throw error;
+            if (data.session) { closeModal(); toast('Conta criada! Suas notas estão indo para a nuvem.'); }
+            else { mode = 'login'; draw(); $('.auth-msg').textContent = 'Conta criada. Abra o e-mail de confirmação, toque no link e depois entre aqui.'; $('form input[name="email"]').value = email; }
+          }
+        } catch (err) {
+          msg.textContent = traduz(err.message);
+        } finally { btn.disabled = false; }
+      };
+    };
+    draw();
+  }
+
+  function openServerSetup() {
+    const cfg = sbConfig();
+    const body = openModal('Servidor da conta', `
+      <div class="auth">
+        <p class="acct-note">O login usa o <b>Supabase</b> (gratuito). Crie um projeto em supabase.com, rode o SQL do README e cole aqui o <b>Project URL</b> e a chave <b>anon public</b> (Settings → API).</p>
+        <label>Project URL<input name="url" type="url" placeholder="https://xxxx.supabase.co" value="${esc(cfg.url)}" autocapitalize="off" autocorrect="off" spellcheck="false"></label>
+        <label>Chave anon public<input name="key" type="text" placeholder="eyJhbGciOi…" value="${esc(cfg.key)}" autocapitalize="off" autocorrect="off" spellcheck="false"></label>
+        <div class="auth-msg"></div>
+        <button class="primary-btn wide" data-act="save" type="button">Salvar e continuar</button>
+        ${cfg.custom ? '<button class="link-btn" data-act="clear" type="button">Usar o servidor padrão do app</button>' : ''}
+      </div>`);
+    body.onclick = async (e) => {
+      const act = e.target.closest('[data-act]')?.dataset.act;
+      if (act === 'save') {
+        const url = $('input[name="url"]', body).value.trim().replace(/\/+$/, '');
+        const key = $('input[name="key"]', body).value.trim();
+        if (!/^https:\/\/.+/.test(url) || key.length < 20) { $('.auth-msg', body).textContent = 'Confira o endereço e a chave.'; return; }
+        localStorage.setItem(SB_KEY, JSON.stringify({ url, key }));
+        await initSync();
+        openAccount();
+      } else if (act === 'clear') {
+        localStorage.removeItem(SB_KEY);
+        await initSync();
+        closeModal();
+      }
+    };
+  }
 
   function htmlToMd(html) {
     const d = document.createElement('div');
@@ -1697,20 +2341,86 @@
     renderSidebar();
   });
 
-  // deslizar da borda esquerda abre o menu
+  // menu lateral que acompanha o dedo (deslizar da borda esquerda abre; para a esquerda fecha)
+  const sidebar = $('#sidebar'), scrim = $('#scrim');
   let sw = null;
   document.addEventListener('touchstart', (e) => {
+    if (!isMobile() || e.touches.length > 1 || !sheet.hidden || !modal.hidden) { sw = null; return; }
     const t = e.touches[0];
-    sw = (t.clientX < 24 || document.body.classList.contains('sb-open')) ? { x: t.clientX, y: t.clientY } : null;
+    const open = document.body.classList.contains('sb-open');
+    if ((!open && t.clientX < 22) || (open && (sidebar.contains(e.target) || e.target === scrim))) {
+      sw = { x: t.clientX, y: t.clientY, open, w: sidebar.offsetWidth, active: false, t: Date.now() };
+    } else sw = null;
   }, { passive: true });
-  document.addEventListener('touchend', (e) => {
-    if (!sw || !isMobile()) return;
-    const t = e.changedTouches[0];
-    const dx = t.clientX - sw.x, dy = Math.abs(t.clientY - sw.y);
-    if (dy < 60 && dx > 60) document.body.classList.add('sb-open');
-    if (dy < 60 && dx < -60) document.body.classList.remove('sb-open');
-    sw = null;
+  document.addEventListener('touchmove', (e) => {
+    if (!sw) return;
+    const t = e.touches[0];
+    const dx = t.clientX - sw.x, dy = t.clientY - sw.y;
+    if (!sw.active) {
+      if (Math.abs(dx) < 8 || Math.abs(dy) > Math.abs(dx)) { if (Math.abs(dy) > 10) sw = null; return; }
+      sw.active = true;
+      document.body.classList.add('sb-drag');
+      document.activeElement?.blur?.();
+    }
+    const x = Math.max(-sw.w, Math.min(0, (sw.open ? 0 : -sw.w) + dx));
+    sw.x1 = x;
+    sidebar.style.transform = `translateX(${x}px)`;
+    scrim.style.opacity = String(1 + x / sw.w);
+    if (e.cancelable) e.preventDefault();
+  }, { passive: false });
+  const endSwipe = (e) => {
+    if (!sw) return;
+    const s0 = sw; sw = null;
+    if (!s0.active) return;
+    document.body.classList.remove('sb-drag');
+    sidebar.style.transform = ''; scrim.style.opacity = '';
+    const t = e.changedTouches?.[0];
+    const v = t ? (t.clientX - s0.x) / Math.max(1, Date.now() - s0.t) : 0; // px/ms
+    const openNow = v > 0.4 ? true : v < -0.4 ? false : (s0.x1 ?? -s0.w) > (s0.open ? -s0.w * 0.35 : -s0.w * 0.65);
+    document.body.classList.toggle('sb-open', openNow);
+  };
+  document.addEventListener('touchend', endSwipe, { passive: true });
+  document.addEventListener('touchcancel', endSwipe, { passive: true });
+
+  // folhas de opções fecham arrastando para baixo
+  let sd = null;
+  sheet.addEventListener('touchstart', (e) => {
+    const panel = $('.sheet-panel', sheet);
+    if (panel.scrollTop > 0) { sd = null; return; }
+    sd = { y: e.touches[0].clientY, panel, dy: 0, t: Date.now() };
   }, { passive: true });
+  sheet.addEventListener('touchmove', (e) => {
+    if (!sd) return;
+    sd.dy = Math.max(0, e.touches[0].clientY - sd.y);
+    if (sd.dy > 4) {
+      sd.panel.style.transition = 'none';
+      sd.panel.style.transform = `translateY(${sd.dy}px)`;
+      if (e.cancelable) e.preventDefault();
+    }
+  }, { passive: false });
+  sheet.addEventListener('touchend', () => {
+    if (!sd) return;
+    const { panel, dy, t } = sd; sd = null;
+    panel.style.transition = '';
+    if (dy > 110 || (dy > 30 && dy / (Date.now() - t) > 0.6)) {
+      panel.style.transform = 'translateY(100%)';
+      setTimeout(() => { closeSheet(); panel.style.transform = ''; }, 160);
+    } else panel.style.transform = '';
+  });
+
+  // barra inferior
+  noBlur($('#bnav'), (e) => {
+    const k = e.target.closest('button')?.dataset.nav;
+    if (k === 'pages') document.body.classList.add('sb-open');
+    else if (k === 'search') openSearch();
+    else if (k === 'add') {
+      if (!currentId) { newPage(null); return; }
+      // sem bloco em foco: adiciona no fim da página
+      blockPicker(lastFocusedBlock && lastFocusedBlock.isConnected ? lastFocusedBlock : editor.lastElementChild);
+    } else if (k === 'newpage') newPage(null);
+    else if (k === 'account') openSettings();
+  });
+  $('#syncBadge').addEventListener('click', () => { document.body.classList.remove('sb-open'); openAccount(); });
 
   document.addEventListener('keydown', (e) => {
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); openSearch(); }
@@ -1726,21 +2436,33 @@
   });
   document.addEventListener('visibilitychange', () => { if (document.hidden) flush(); });
   window.addEventListener('pagehide', flush);
-  // outra aba alterou os dados
-  window.addEventListener('storage', (e) => {
-    if (e.key !== KEY || !e.newValue) return;
-    db = JSON.parse(e.newValue);
-    if (!alive(currentId)) currentId = db.root.find(alive) || null;
-    render();
-  });
+  // outra aba/janela alterou os dados
+  if (bc) bc.onmessage = async () => {
+    if (editingNow()) return;
+    try {
+      const d = await idb.get('kv', 'db');
+      if (!d) return;
+      db = normalize(d);
+      resetSigs();
+      if (!alive(currentId)) currentId = db.root.find(alive) || null;
+      render();
+    } catch {}
+  };
+  window.addEventListener('online', () => syncNow());
+  window.addEventListener('offline', () => sync.user && setSyncState('offline'));
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) syncSoon(300); });
+  setInterval(() => { if (!document.hidden) syncNow(); }, 60000);
 
   // ============ início ============
-  db = load();
-  applyTheme();
-  persist();
-  const fromHash = location.hash.slice(1);
-  const start = alive(fromHash) ? fromHash : alive(db.settings.last) ? db.settings.last : db.root.find(alive);
-  openPage(start || null);
+  (async () => {
+    await load();
+    applyTheme();
+    const fromHash = location.hash.slice(1);
+    const start = alive(fromHash) ? fromHash : alive(db.settings.last) ? db.settings.last : db.root.find(alive);
+    openPage(start || null);
+    document.body.classList.add('ready');
+    initSync();
+  })();
 
   if ('serviceWorker' in navigator && location.protocol !== 'file:') {
     navigator.serviceWorker.register('sw.js').catch(() => {});
