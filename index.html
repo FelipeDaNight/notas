@@ -1,0 +1,110 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+  <title>Notas</title>
+  <meta name="description" content="Notas: páginas e blocos, offline, no seu iPhone.">
+  <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#191919" media="(prefers-color-scheme: dark)">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="apple-mobile-web-app-title" content="Notas">
+  <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+  <link rel="icon" href="icons/icon-192.png">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div id="app">
+    <aside id="sidebar" aria-label="Páginas">
+      <div class="sb-head">
+        <div class="sb-brand"><img class="brand-mark" src="icons/icon-192.png" alt=""> Notas</div>
+        <button class="icon-btn only-mobile" id="sbClose" aria-label="Fechar menu">✕</button>
+      </div>
+      <button class="sb-item" id="btnSearch"><span class="sb-ic">🔍</span> Buscar</button>
+      <button class="sb-item" id="btnSettings"><span class="sb-ic">⚙️</span> Ajustes</button>
+      <button class="sb-item" id="btnNewPageTop"><span class="sb-ic">➕</span> Nova página</button>
+
+      <div class="sb-section" id="favSection">
+        <div class="sb-label">Favoritos</div>
+        <div id="favList"></div>
+      </div>
+      <div class="sb-section">
+        <div class="sb-label">Páginas <button class="mini-btn" id="btnNewPage" aria-label="Nova página">+</button></div>
+        <div id="tree"></div>
+      </div>
+      <div class="sb-foot">
+        <button class="sb-item" id="btnTrash"><span class="sb-ic">🗑️</span> Lixeira</button>
+      </div>
+    </aside>
+    <div id="scrim"></div>
+
+    <main id="main">
+      <header id="topbar">
+        <button class="icon-btn" id="sbOpen" aria-label="Abrir menu">☰</button>
+        <nav id="crumbs"></nav>
+        <div class="top-actions">
+          <button class="icon-btn" id="btnFav" aria-label="Favoritar">☆</button>
+          <button class="icon-btn" id="btnMore" aria-label="Mais opções">⋯</button>
+        </div>
+      </header>
+
+      <div id="scroller">
+        <div id="cover"></div>
+        <article id="page">
+          <div id="pageHead">
+            <div class="head-tools">
+              <button class="ghost-btn" id="btnAddIcon">☺ Ícone</button>
+              <button class="ghost-btn" id="btnAddCover">🖼 Capa</button>
+            </div>
+            <button id="pageIcon" aria-label="Mudar ícone"></button>
+            <h1 id="pageTitle" contenteditable="true" spellcheck="true" data-placeholder="Sem título"></h1>
+          </div>
+          <div id="editor"></div>
+          <div id="editorTail" aria-hidden="true"></div>
+        </article>
+        <div id="empty" hidden>
+          <div class="empty-emoji">📝</div>
+          <p>Nenhuma página ainda.</p>
+          <button class="primary-btn" id="btnFirstPage">Criar primeira página</button>
+        </div>
+      </div>
+    </main>
+  </div>
+
+  <!-- barra acima do teclado (iPhone) -->
+  <div id="kbar" hidden>
+    <button data-k="add" aria-label="Inserir bloco">＋</button>
+    <button data-k="todo" aria-label="Tarefa">☑︎</button>
+    <button data-k="bullet" aria-label="Lista">•</button>
+    <button data-k="h2" aria-label="Título">H</button>
+    <button data-k="bold" aria-label="Negrito"><b>B</b></button>
+    <button data-k="italic" aria-label="Itálico"><i>I</i></button>
+    <button data-k="up" aria-label="Mover bloco para cima">↑</button>
+    <button data-k="down" aria-label="Mover bloco para baixo">↓</button>
+    <button data-k="done" class="kdone" aria-label="Fechar teclado">OK</button>
+  </div>
+
+  <!-- barra de formatação de seleção -->
+  <div id="fmt" hidden>
+    <button data-f="bold"><b>B</b></button>
+    <button data-f="italic"><i>I</i></button>
+    <button data-f="underline"><u>U</u></button>
+    <button data-f="strikeThrough"><s>S</s></button>
+    <button data-f="code"><code>&lt;/&gt;</code></button>
+    <button data-f="link">🔗</button>
+    <button data-f="mark">🖍</button>
+  </div>
+
+  <div id="slash" class="popover" hidden></div>
+  <div id="sheet" hidden><div class="sheet-panel"></div></div>
+  <div id="modal" hidden><div class="modal-panel"></div></div>
+  <div id="toast" hidden></div>
+  <input type="file" id="fileImg" accept="image/*" hidden>
+  <input type="file" id="fileJson" accept="application/json,.json" hidden>
+
+  <script src="app.js"></script>
+</body>
+</html>
