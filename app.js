@@ -1794,8 +1794,8 @@
     const count = Object.values(db.pages).filter((p) => !p.trashed).length;
     const body = openModal('Ajustes', `
       <button class="set-row account-row" data-act="account" type="button">
-        <span class="avatar">${sync.user ? esc((sync.user.email || '?')[0].toUpperCase()) : '☁︎'}</span>
-        <span class="s-txt">${sync.user ? esc(sync.user.email) : 'Entrar ou criar conta'}<small>${esc(syncLabel())}</small></span>
+        <span class="avatar">${sync.user ? initial(sync.user) : '☁︎'}</span>
+        <span class="s-txt">${sync.user ? esc(userName(sync.user)) : 'Entrar ou criar conta'}<small>${esc(syncLabel())}</small></span>
         <span class="chev-r">›</span></button>
       <button class="set-row account-row" data-act="notify" type="button">
         <span class="avatar">⏰</span>
@@ -2293,6 +2293,7 @@ $$);`;
         const was = sync.user?.id;
         sync.user = session?.user || null;
         setSyncState(sync.user ? 'idle' : 'out');
+        if (sync.user) hideAuth();
         // não chamar o Supabase dentro deste callback; agenda para depois
         if (sync.user && sync.user.id !== was) setTimeout(() => { syncNow(); enablePush(true); }, 0);
         if (ev === 'PASSWORD_RECOVERY') setTimeout(askNewPassword, 300);
@@ -2510,12 +2511,10 @@ $$);`;
   }
 
   function openAccount() {
-    const cfg = sbConfig();
-    if (!cfg.url || !cfg.key) return openServerSetup();
     if (sync.user) {
       const body = openModal('Conta', `
-        <div class="acct-card"><span class="avatar big">${esc((sync.user.email || '?')[0].toUpperCase())}</span>
-          <div><b>${esc(sync.user.email)}</b><small>${esc(syncLabel())}</small></div></div>
+        <div class="acct-card"><span class="avatar big">${initial(sync.user)}</span>
+          <div><b>${esc(userName(sync.user))}</b><small>${esc(sync.user.email)} · ${esc(syncLabel())}</small></div></div>
         <p class="acct-note">Suas notas ficam salvas na sua conta e aparecem em qualquer aparelho em que você entrar. Sem internet, o app continua funcionando e envia as mudanças depois.</p>
         <div class="acct-actions">
           <button class="primary-btn wide" data-act="sync" type="button">Sincronizar agora</button>
@@ -2537,88 +2536,172 @@ $$);`;
             await resetLocal();
           }
           closeModal();
-          toast('Você saiu da conta.');
+          showAuth('login', { msg: 'Você saiu da conta.', ok: true });
         } else if (act === 'server') openServerSetup();
       };
       return;
     }
-    let mode = 'login';
-    const draw = () => {
-      const body = openModal(mode === 'login' ? 'Entrar' : 'Criar conta', `
-        <form class="auth" autocomplete="on">
-          <p class="acct-note">${mode === 'login' ? 'Entre para guardar suas notas na nuvem e usar em qualquer aparelho.' : 'Crie uma conta gratuita. Suas notas atuais deste aparelho vão junto.'}</p>
-          <label>E-mail<input name="email" type="email" autocomplete="username" inputmode="email" autocapitalize="off" required></label>
-          <label>Senha<input name="password" type="password" autocomplete="${mode === 'login' ? 'current-password' : 'new-password'}" minlength="6" required></label>
-          <div class="auth-msg" role="status"></div>
-          <button class="primary-btn wide" type="submit">${mode === 'login' ? 'Entrar' : 'Criar conta'}</button>
-          <div class="auth-alt">
-            ${mode === 'login'
-              ? '<button type="button" class="link-btn" data-act="signup">Não tem conta? <b>Criar conta</b></button><button type="button" class="link-btn" data-act="forgot">Esqueci a senha</button>'
-              : '<button type="button" class="link-btn" data-act="login">Já tem conta? <b>Entrar</b></button>'}
-          </div>
-        </form>`);
-      const form = $('form', body), msg = $('.auth-msg', body);
-      setTimeout(() => form.email.focus(), 50);
-      body.onclick = async (e) => {
-        const act = e.target.closest('[data-act]')?.dataset.act;
-        if (act === 'signup' || act === 'login') { mode = act; draw(); }
-        if (act === 'forgot') {
-          if (!form.email.value) { msg.textContent = 'Digite seu e-mail acima primeiro.'; return; }
-          const { error } = await sync.client.auth.resetPasswordForEmail(form.email.value, { redirectTo: location.origin + location.pathname });
-          msg.textContent = error ? traduz(error.message) : 'Enviamos um link para redefinir a senha.';
-        }
-      };
-      form.onsubmit = async (e) => {
-        e.preventDefault();
-        const btn = $('button[type="submit"]', form);
-        btn.disabled = true; msg.textContent = 'Aguarde…';
-        const email = form.email.value.trim(), password = form.password.value;
-        try {
-          if (mode === 'login') {
-            const { error } = await sync.client.auth.signInWithPassword({ email, password });
-            if (error) throw error;
-            closeModal();
-            toast('Bem-vindo! Sincronizando suas notas…');
-          } else {
-            const { data, error } = await sync.client.auth.signUp({ email, password, options: { emailRedirectTo: location.origin + location.pathname } });
-            if (error) throw error;
-            if (data.session) { closeModal(); toast('Conta criada! Suas notas estão indo para a nuvem.'); }
-            else { mode = 'login'; draw(); $('.auth-msg').textContent = 'Conta criada. Abra o e-mail de confirmação, toque no link e depois entre aqui.'; $('form input[name="email"]').value = email; }
-          }
-        } catch (err) {
-          msg.textContent = traduz(err.message);
-        } finally { btn.disabled = false; }
-      };
+    showAuth('login');
+  }
+
+  // ============ tela de entrada (login / cadastro) ============
+  const SKIP_KEY = 'notas.semConta';
+  const userName = (u) => (u?.user_metadata?.name || '').trim() || (u?.email || '').split('@')[0];
+  const initial = (u) => esc((userName(u) || '?')[0].toUpperCase());
+  const eye = '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg>';
+
+  function hideAuth() {
+    const el = $('#auth');
+    if (!el) return;
+    document.activeElement?.blur();
+    el.classList.add('out');
+    setTimeout(() => el.remove(), 260);
+  }
+
+  function showAuth(mode = 'login', opts = {}) {
+    const cfg = sbConfig();
+    if (!cfg.url || !cfg.key) mode = 'server';
+    let el = $('#auth');
+    if (!el) {
+      el = document.createElement('div');
+      el.id = 'auth';
+      el.className = 'auth-screen';
+      document.body.appendChild(el);
+      closeModal(); closeSheet();
+      document.body.classList.remove('sb-open');
+      if (currentId) flush();
+    }
+    const field = (label, html) => `<label class="a-field"><span>${label}</span>${html}</label>`;
+    const pw = (name, ph, ac) => `<div class="a-pw"><input class="a-input" name="${name}" type="password" placeholder="${ph}" autocomplete="${ac}" required><button type="button" class="a-eye" data-act="eye" aria-label="Mostrar senha">${eye}</button></div>`;
+    const email = field('E-mail', `<input class="a-input" name="email" type="email" placeholder="voce@email.com" autocomplete="username" inputmode="email" autocapitalize="none" autocorrect="off" spellcheck="false" required value="${esc(opts.email || '')}">`);
+    const sub = {
+      login: 'Entre para ver suas notas em qualquer aparelho',
+      signup: 'Crie sua conta para começar',
+      forgot: 'Vamos te mandar um link para criar uma senha nova',
+      server: 'Conecte o servidor da conta (só uma vez)',
+    }[mode];
+    let fields = '', submit = '', links = '';
+    if (mode === 'login') {
+      fields = email + field('Senha', pw('password', 'Sua senha', 'current-password'));
+      submit = 'Entrar';
+      links = `<button type="button" class="a-link" data-act="forgot">Esqueci minha senha</button>
+        <button type="button" class="a-link strong" data-act="signup">Criar uma conta nova</button>`;
+    } else if (mode === 'signup') {
+      fields = field('Nome', '<input class="a-input" name="name" placeholder="Como quer ser chamado" autocomplete="name" autocapitalize="words" required>') + email +
+        field('Senha', pw('password', 'Mínimo de 8 caracteres', 'new-password')) +
+        field('Confirmar senha', pw('password2', 'Repita a senha', 'new-password'));
+      submit = 'Criar conta';
+      links = '<button type="button" class="a-link strong" data-act="login">Já tenho conta — entrar</button>';
+    } else if (mode === 'forgot') {
+      fields = email;
+      submit = 'Enviar link';
+      links = '<button type="button" class="a-link strong" data-act="login">Voltar para entrar</button>';
+    } else {
+      fields = `<p class="a-note">O login usa o <b>Supabase</b> (gratuito). Crie um projeto em supabase.com, rode o SQL do README e cole aqui o <b>Project URL</b> e a chave <b>anon public</b> (Project Settings → API).</p>` +
+        field('Project URL', `<input class="a-input" name="url" type="url" placeholder="https://xxxx.supabase.co" value="${esc(cfg.url)}" autocapitalize="none" autocorrect="off" spellcheck="false" required>`) +
+        field('Chave anon public', `<input class="a-input" name="key" placeholder="eyJhbGciOi…" value="${esc(cfg.key)}" autocapitalize="none" autocorrect="off" spellcheck="false" required>`);
+      submit = 'Conectar';
+      links = cfg.custom ? '<button type="button" class="a-link" data-act="clear">Usar o servidor padrão do app</button>' : '';
+    }
+    el.innerHTML = `
+      <div class="a-glow"></div>
+      <div class="a-wrap">
+        <div class="a-hero">
+          <img class="a-logo" src="icons/apple-touch-icon.png" alt="">
+          <h1>Notas</h1>
+          <p>${sub}</p>
+        </div>
+        <form class="a-form" novalidate>
+          <div class="a-msg" role="alert" hidden></div>
+          ${fields}
+          <button class="a-btn" type="submit">${submit}</button>
+          <div class="a-links">${links}</div>
+        </form>
+        <div class="a-foot">
+          <div class="a-or"><span>ou</span></div>
+          <button type="button" class="a-skip" data-act="skip">Continuar sem conta</button>
+          <small>As notas ficam salvas só neste aparelho. Dá para entrar depois em Ajustes.</small>
+        </div>
+      </div>`;
+    const form = $('.a-form', el), msg = $('.a-msg', el), btn = $('.a-btn', el);
+    const say = (text, ok) => { msg.hidden = !text; msg.textContent = text || ''; msg.classList.toggle('ok', !!ok); };
+    if (opts.msg) say(opts.msg, opts.ok);
+    if (!matchMedia('(pointer: coarse)').matches) setTimeout(() => $('input', form)?.focus(), 80);
+
+    el.onclick = async (e) => {
+      const b = e.target.closest('[data-act]');
+      if (!b) return;
+      const act = b.dataset.act;
+      if (act === 'eye') {
+        const inp = b.previousElementSibling;
+        inp.type = inp.type === 'password' ? 'text' : 'password';
+        b.classList.toggle('on', inp.type === 'text');
+      } else if (act === 'login' || act === 'signup' || act === 'forgot') {
+        showAuth(act, { email: form.email?.value });
+      } else if (act === 'skip') {
+        localStorage.setItem(SKIP_KEY, '1');
+        hideAuth();
+      } else if (act === 'clear') {
+        localStorage.removeItem(SKIP_KEY);
+        localStorage.removeItem(SB_KEY);
+        await initSync();
+        showAuth('login');
+      }
     };
-    draw();
+
+    form.onsubmit = async (e) => {
+      e.preventDefault();
+      say('');
+      const v = (n) => (form[n]?.value || '').trim();
+      if (mode === 'server') {
+        const url = v('url').replace(/\/+$/, ''), key = v('key');
+        if (!/^https:\/\/.+/.test(url)) return say('Confira o Project URL (começa com https://).');
+        if (key.length < 20) return say('Confira a chave anon public.');
+        localStorage.setItem(SB_KEY, JSON.stringify({ url, key }));
+        btn.disabled = true; btn.textContent = 'Aguarde…';
+        await initSync();
+        if (sync.state === 'error') { btn.disabled = false; btn.textContent = submit; return say('Não foi possível conectar. Confira os dados.'); }
+        return sync.user ? hideAuth() : showAuth('login', { msg: 'Servidor conectado. Agora entre ou crie sua conta.', ok: true });
+      }
+      const mail = v('email');
+      if (!/^\S+@\S+\.\S+$/.test(mail)) return say('Digite um e-mail válido.');
+      if (mode === 'signup') {
+        if (!v('name')) return say('Digite seu nome.');
+        if (form.password.value.length < 8) return say('A senha precisa ter pelo menos 8 caracteres.');
+        if (form.password.value !== form.password2.value) return say('As senhas não são iguais.');
+      } else if (mode === 'login' && !form.password.value) return say('Digite sua senha.');
+      btn.disabled = true; btn.textContent = 'Aguarde…';
+      const back = location.origin + location.pathname;
+      try {
+        if (mode === 'login') {
+          const { error } = await sync.client.auth.signInWithPassword({ email: mail, password: form.password.value });
+          if (error) throw error;
+          localStorage.removeItem(SKIP_KEY);
+          hideAuth();
+          toast('Bem-vindo! Sincronizando suas notas…');
+        } else if (mode === 'signup') {
+          const { data, error } = await sync.client.auth.signUp({ email: mail, password: form.password.value, options: { data: { name: v('name') }, emailRedirectTo: back } });
+          if (error) throw error;
+          if (data.user && Array.isArray(data.user.identities) && !data.user.identities.length) throw new Error('already registered');
+          localStorage.removeItem(SKIP_KEY);
+          if (data.session) { hideAuth(); toast('Conta criada! Suas notas estão indo para a nuvem.'); }
+          else showAuth('login', { email: mail, ok: true, msg: 'Conta criada! Abra o e-mail de confirmação, toque no link e depois entre aqui.' });
+          return;
+        } else {
+          const { error } = await sync.client.auth.resetPasswordForEmail(mail, { redirectTo: back });
+          if (error) throw error;
+          return showAuth('login', { email: mail, ok: true, msg: 'Se existir uma conta com esse e-mail, o link chega em instantes.' });
+        }
+      } catch (err) {
+        say(traduz(err.message));
+      }
+      if (btn.isConnected) { btn.disabled = false; btn.textContent = submit; }
+    };
   }
 
   function openServerSetup() {
-    const cfg = sbConfig();
-    const body = openModal('Servidor da conta', `
-      <div class="auth">
-        <p class="acct-note">O login usa o <b>Supabase</b> (gratuito). Crie um projeto em supabase.com, rode o SQL do README e cole aqui o <b>Project URL</b> e a chave <b>anon public</b> (Settings → API).</p>
-        <label>Project URL<input name="url" type="url" placeholder="https://xxxx.supabase.co" value="${esc(cfg.url)}" autocapitalize="off" autocorrect="off" spellcheck="false"></label>
-        <label>Chave anon public<input name="key" type="text" placeholder="eyJhbGciOi…" value="${esc(cfg.key)}" autocapitalize="off" autocorrect="off" spellcheck="false"></label>
-        <div class="auth-msg"></div>
-        <button class="primary-btn wide" data-act="save" type="button">Salvar e continuar</button>
-        ${cfg.custom ? '<button class="link-btn" data-act="clear" type="button">Usar o servidor padrão do app</button>' : ''}
-      </div>`);
-    body.onclick = async (e) => {
-      const act = e.target.closest('[data-act]')?.dataset.act;
-      if (act === 'save') {
-        const url = $('input[name="url"]', body).value.trim().replace(/\/+$/, '');
-        const key = $('input[name="key"]', body).value.trim();
-        if (!/^https:\/\/.+/.test(url) || key.length < 20) { $('.auth-msg', body).textContent = 'Confira o endereço e a chave.'; return; }
-        localStorage.setItem(SB_KEY, JSON.stringify({ url, key }));
-        await initSync();
-        openAccount();
-      } else if (act === 'clear') {
-        localStorage.removeItem(SB_KEY);
-        await initSync();
-        closeModal();
-      }
-    };
+    closeModal();
+    showAuth('server');
   }
 
   function htmlToMd(html) {
@@ -2833,9 +2916,11 @@ $$);`;
     openPage(start || null);
     if (hashBlock && start === hashPage) goToBlock(hashPage, hashBlock);
     document.body.classList.add('ready');
-    initSync();
     checkReminders();
     setInterval(checkReminders, 15000);
+    const askLogin = !localStorage.getItem(SKIP_KEY);
+    await initSync();
+    if (askLogin && !sync.user) showAuth('login');
   })();
 
   if ('serviceWorker' in navigator && location.protocol !== 'file:') {

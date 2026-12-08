@@ -30,10 +30,11 @@ O login usa o [Supabase](https://supabase.com), que tem plano gratuito.
 1. Crie uma conta e um projeto no Supabase.
 2. Abra **SQL Editor → New query**, cole o conteúdo de [`supabase.sql`](supabase.sql) e toque em **Run**.
 3. Em **Project Settings → API**, copie o **Project URL** e a chave **anon public**.
-4. Cole os dois em [`config.js`](config.js) e publique, ou preencha direto no app em **Conta → Entrar ou criar conta**.
+4. Cole os dois em [`config.js`](config.js) e publique, ou preencha direto na tela de entrada do app (ela pede o servidor enquanto o `config.js` estiver vazio).
 5. Em **Authentication → URL Configuration**, coloque o endereço do app (ex.: `https://SEU-USUARIO.github.io/notas/`) em **Site URL**, para os links de confirmação de e-mail abrirem o app.
+6. (Opcional) Para entrar logo depois de criar a conta, sem precisar confirmar o e-mail, desligue **Authentication → Sign In / Providers → Email → Confirm email**.
 
-Depois disso, toque em **Conta** no app e crie sua conta com e-mail e senha. As notas que já estavam no aparelho vão junto para a conta.
+Depois disso, o app abre na tela de entrada: crie sua conta com nome, e-mail e senha (ou toque em **Continuar sem conta** para usar só no aparelho e entrar depois em **Ajustes → Conta**). As notas que já estavam no aparelho vão junto para a conta.
 
 **Como funciona:** cada página é salva no aparelho (IndexedDB) e sincronizada com a tabela `notas_docs`. Se a mesma página for editada em dois aparelhos sem internet, fica a versão editada por último. Fotos vão para o bucket privado `notas`. As regras (RLS) do `supabase.sql` garantem que cada pessoa só acessa as próprias notas; a chave anon é pública por natureza.
 

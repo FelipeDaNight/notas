@@ -1,5 +1,5 @@
 // Cache do app para funcionar offline. Mude a versão ao publicar alterações.
-const VERSION = 'notas-v3';
+const VERSION = 'notas-v4';
 const ASSETS = [
   './', 'index.html', 'styles.css', 'app.js', 'config.js', 'manifest.webmanifest',
   'vendor/supabase.js',
